@@ -59,10 +59,7 @@ PBL_LOG_MODULE_DECLARE(bt, CONFIG_BT_LOG_LEVEL);
 #define OP_VS_SLEEP_MODE      0xfd0cU
 
 #ifdef CONFIG_BT_CC2564_LINK_TEST
-#define OP_VS_RF_CALIBRATION 0xfd80U
-#define OP_VS_SYSTEM_STATUS  0xfe1fU
-// Calibration period: units of 10 s up to 0xfd, or
-#define RF_CAL_STOP 0xffU
+#define OP_VS_SYSTEM_STATUS 0xfe1fU
 
 volatile uint8_t g_cc2564_test;
 #endif
@@ -291,8 +288,8 @@ static void prv_log_system_status(void) {
   // status, version (2), revision, mode, FREF in kHz (2), slow clock (1 external), ...
   uint8_t ret[10] = {0};
   const int status = prv_command(cmd, sizeof(cmd), ret, sizeof(ret));
-  PBL_LOG_ERR("CC2564 status %d: %u.%u rev %u fref %u slow clock %u", status, ret[1], ret[2],
-              ret[3], ret[5] | (ret[6] << 8), ret[7]);
+  PBL_LOG_ERR("CC2564 test %u: status %d, %u.%u rev %u slow clock %u", g_cc2564_test, status,
+              ret[1], ret[2], ret[3], ret[7]);
 }
 #endif
 
@@ -353,31 +350,15 @@ static bool prv_run_bts(void) {
 #endif
 
 #ifdef CONFIG_BT_CC2564_LINK_TEST
-    bool optional = false;
-    if (opcode == OP_VS_RF_CALIBRATION && len >= 10U && pkt[4] != 0U) {
-      // The script asks for one every 600 s if the temperature changed.
-      optional = true;
-      if (g_cc2564_test == CC2564_TEST_CAL_FORCED) {
-        pkt[4] = 6U;
-        pkt[9] = 1U;
-      } else {
-        pkt[4] = RF_CAL_STOP;
-      }
-    } else if (opcode == OP_VS_SLEEP_MODE && len >= 6U) {
+    if (opcode == OP_VS_SLEEP_MODE && len >= 6U) {
       prv_log_system_status();
-      if (g_cc2564_test == CC2564_TEST_NO_SLEEP) {
+      if (cc2564_test_has(CC2564_TEST_NO_SLEEP)) {
         pkt[5] = 0U;
       }
     }
 #endif
 
     const int status = prv_command(pkt, len, nullptr, 0U);
-#ifdef CONFIG_BT_CC2564_LINK_TEST
-    if (optional) {
-      PBL_LOG_ERR("CC2564 test %u: calibration %02x status %d", g_cc2564_test, pkt[4], status);
-      continue;
-    }
-#endif
     if (status != 0) {
       snprintf(s_status, sizeof(s_status), "Init %u %04x:%d", commands, opcode, status);
       return false;

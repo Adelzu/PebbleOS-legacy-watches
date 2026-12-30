@@ -77,13 +77,12 @@ config BT_CONTROLLER_DIAGNOSTICS
       reason. For bringing up a port; not something to ship upstream.
 
 config BT_CC2564_LINK_TEST
-    bool "Find out what ends links on the CC2564"
+    bool "Find out what kills links on the CC2564"
     depends on BT_CC2564_SLEEP
     help
-      For test builds. Runs the controller with the radio calibration forced
-      every minute until a link ends, then without periodic calibration. If
-      links still end, also with slow connection parameters, then also
-      without deep sleep. The log tells which one each link ran with.
+      For test builds. Starts the controller as always until a link fails or
+      its data dies, then with one thing changed at a time, then with all of
+      them. The log tells which setup each link ran with.
 
 config BT_CC2564_SLEEP_NO_STOP
     bool "Keep the host out of STOP while the controller sleeps"

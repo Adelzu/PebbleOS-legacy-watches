@@ -64,16 +64,21 @@ void cc2564_cts_wake_disable(void);
 bool cc2564_cts_clear(void);
 
 #ifdef CONFIG_BT_CC2564_LINK_TEST
-/** What the next cc2564_boot() sets up; each step after the second adds to the one before. */
+/** What the next cc2564_boot() and its links run with. */
 enum cc2564_test {
-  CC2564_TEST_CAL_FORCED, /**< Radio calibration every minute */
-  CC2564_TEST_CAL_OFF,    /**< No periodic calibration */
-  CC2564_TEST_SLOW_LINK,  /**< Stock connection interval and latency */
-  CC2564_TEST_NO_SLEEP,   /**< No deep sleep */
+  CC2564_TEST_NONE,      /**< As always */
+  CC2564_TEST_NO_RESET,  /**< No HCI Reset with deep sleep on, as SWRA288 asks */
+  CC2564_TEST_SLOW_LINK, /**< Stock connection interval and latency */
+  CC2564_TEST_NO_SLEEP,  /**< No deep sleep */
+  CC2564_TEST_ALL,
   CC2564_TEST_NUM,
 };
 
 extern volatile uint8_t g_cc2564_test;
+
+static inline bool cc2564_test_has(enum cc2564_test test) {
+  return g_cc2564_test == test || g_cc2564_test == CC2564_TEST_ALL;
+}
 #endif
 
 /** @brief How far the last boot got, for diagnostics. */
