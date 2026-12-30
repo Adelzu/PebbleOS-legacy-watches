@@ -4,6 +4,7 @@
 #include <errno.h>
 
 #include <pbl/drivers/gpio/stm32f4.h>
+#include <pbl/kernel/irq.h>
 
 static const struct pbl_gpio_stm32f4 *prv_port(const struct pbl_gpio_port *port) {
   return PBL_CONTAINER_OF(port, const struct pbl_gpio_stm32f4, port);
@@ -31,7 +32,11 @@ static void prv_init_pin(GPIO_TypeDef *regs, uint8_t pin, GPIOMode_TypeDef mode,
     .GPIO_PuPd = prv_pull(flags),
   };
 
+  // The registers are shared by the port's pins, some changed from interrupts
+  // (the Bluetooth RTS).
+  pbl_irq_lock();
   GPIO_Init(regs, &init);
+  pbl_irq_unlock();
 }
 
 static int prv_configure(const struct pbl_gpio_port *port, uint8_t pin, uint32_t flags) {
@@ -68,7 +73,9 @@ void pbl_gpio_stm32f4_af(const struct pbl_gpio *gpio, uint8_t af, uint32_t flags
                          GPIOSpeed_TypeDef speed) {
   GPIO_TypeDef *regs = pbl_gpio_stm32f4_regs(gpio);
 
+  pbl_irq_lock();
   GPIO_PinAFConfig(regs, gpio->pin, af);
+  pbl_irq_unlock();
   prv_init_pin(regs, gpio->pin, GPIO_Mode_AF, flags | gpio->flags, speed);
 }
 
