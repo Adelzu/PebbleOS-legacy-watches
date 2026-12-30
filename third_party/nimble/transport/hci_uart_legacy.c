@@ -35,6 +35,7 @@
 #include <pbl/soc/stm32/sleep.h>
 
 #include <host/ble_gap.h>
+#include <host/ble_gatt.h>
 #include <host/ble_hs.h>
 #include <host/ble_hs_hci.h>
 #include <host/ble_store.h>
@@ -117,6 +118,8 @@ static volatile uint32_t s_tx_stalls;
 static volatile uint32_t s_acl_completed;
 static volatile uint32_t s_acl_rx;
 static volatile uint64_t s_last_acl_ticks;
+static volatile uint64_t s_last_acl_tx_ticks;
+static volatile uint64_t s_last_acl_done_ticks;
 #ifdef CONFIG_BT_CONTROLLER_CC2564
 // Bytes received with an overrun or framing error: each may lose a packet.
 static volatile uint32_t s_rx_errors;
@@ -594,6 +597,7 @@ static void prv_note_evt(struct ble_hci_ev *ev) {
       uint8_t *entry = &ev->data[1 + 4 * i];
       uint16_t count = entry[2] | (entry[3] << 8);
       s_acl_completed += count;
+      s_last_acl_done_ticks = pbl_uptime_ticks();
       prv_note_completed(count);
 #ifdef CONFIG_BT_CONTROLLER_DA1468X
       count = prv_acl_track_completed((entry[0] | (entry[1] << 8)) & 0x0fffU, count);
@@ -1039,6 +1043,10 @@ static volatile uint32_t s_hcill_ctrl_wakes;
 static volatile uint32_t s_hcill_host_wakes;
 static volatile uint32_t s_hcill_wake_retries;
 static volatile uint32_t s_hcill_false_wakes;
+// Times the controller asked to sleep within ms of us sending it data.
+#define HCILL_COLLISION_MS 3U
+static volatile uint32_t s_hcill_collisions;
+static volatile uint64_t s_hcill_collision_ticks;
 static volatile uint64_t s_hcill_ctrl_wake_ticks;
 // Last eHCILL messages each way and when the last one passed, for stalls.
 static volatile uint8_t s_hcill_last_rx;
@@ -1082,6 +1090,10 @@ static void prv_hcill_rx(uint8_t msg) {
         return;
       }
       pbl_mutex_lock(&s_tx_mutex, PBL_FOREVER);
+      if ((pbl_uptime_ticks() - s_last_acl_tx_ticks) <= (HCILL_COLLISION_MS * PBL_TICK_HZ) / 1000U) {
+        s_hcill_collisions++;
+        s_hcill_collision_ticks = pbl_uptime_ticks();
+      }
       cc2564_hold_rts(true);
       pbl_irq_lock();
       s_hcill = HcillAsleep;
@@ -1642,6 +1654,7 @@ static void prv_write(const uint8_t *data, size_t len) {
 static void prv_write_mbuf(uint8_t type, struct os_mbuf *om) {
   if (type == HCI_H4_ACL) {
     s_acl_tx++;
+    s_last_acl_tx_ticks = pbl_uptime_ticks();
     prv_note_smp('>', om);
 #ifdef CONFIG_BT_CONTROLLER_DA1468X
     if (om->om_len >= 2U) {
@@ -1715,6 +1728,8 @@ static int prv_watch_conn_cb(uint16_t conn_handle, void *arg) {
 
 static struct ble_gap_event_listener s_watch_listener;
 static uint64_t s_link_since;
+//! When the phone was asked something it has not answered yet, or 0.
+static uint64_t s_probe_at;
 
 static uint32_t prv_secs_since(uint64_t ticks) {
   return (uint32_t)((pbl_uptime_ticks() - ticks) / PBL_TICK_HZ);
@@ -1724,6 +1739,7 @@ static int prv_watch_gap_event(struct ble_gap_event *event, void *arg) {
   if (event->type == BLE_GAP_EVENT_CONNECT && event->connect.status == 0) {
     s_link_since = pbl_uptime_ticks();
     s_last_acl_ticks = s_link_since;
+    s_probe_at = 0U;
   } else if (event->type == BLE_GAP_EVENT_DISCONNECT) {
     PBL_LOG_ERR("Link ended: 0x%04x after %lu s, chip up %lu s, no data %lu s, itvl %u lat %u",
                 (unsigned)event->disconnect.reason, (unsigned long)prv_secs_since(s_link_since),
@@ -1732,6 +1748,86 @@ static int prv_watch_gap_event(struct ble_gap_event *event, void *arg) {
                 event->disconnect.conn.conn_latency);
   }
   return 0;
+}
+
+// Data can stop both ways on a link that stays up, with the controller still
+// answering commands. So on a quiet link, ask the phone too: any answer to a
+// read will do, also an error. Without one, log where the packets are and
+// restart the controller. A phone that never answers is not asked again, as
+// the host ends the link when a read times out (30 s).
+#define PROBE_LOG_S     10U
+#define PROBE_DEAD_S    20U
+#define PROBE_MAX_FAILS 2U
+#define COUNTERS_LOG_S  300U
+
+extern uint16_t ble_hs_hci_avail_pkts;
+
+static bool s_probe_logged;
+static bool s_probe_worked;
+static uint8_t s_probe_fails;
+
+static void prv_log_counters(void) {
+  PBL_LOG_ERR("ACL sent %lu (%lu s ago) done %lu (%lu s) got %lu (%lu s)", (unsigned long)s_acl_tx,
+              (unsigned long)prv_secs_since(s_last_acl_tx_ticks), (unsigned long)s_acl_completed,
+              (unsigned long)prv_secs_since(s_last_acl_done_ticks), (unsigned long)s_acl_rx,
+              (unsigned long)prv_secs_since(s_last_acl_ticks));
+  PBL_LOG_ERR("Link %lu s: credits %u mbufs %d hcill %d collisions %lu (%lu s) rx err %lu",
+              (unsigned long)prv_secs_since(s_link_since), ble_hs_hci_avail_pkts,
+              os_msys_num_free(), (int)s_hcill, (unsigned long)s_hcill_collisions,
+              (unsigned long)prv_secs_since(s_hcill_collision_ticks), (unsigned long)s_rx_errors);
+}
+
+//! @return whether data on the link is dead.
+static bool prv_probe_check(uint16_t conn_handle) {
+  static uint64_t s_counters_at;
+
+  if (conn_handle == BLE_HS_CONN_HANDLE_NONE) {
+    s_probe_at = 0U;
+    s_counters_at = 0U;
+    return false;
+  }
+  if (s_counters_at == 0U || prv_secs_since(s_counters_at) >= COUNTERS_LOG_S) {
+    s_counters_at = pbl_uptime_ticks();
+    prv_log_counters();
+  }
+  if (s_probe_at == 0U) {
+    return false;
+  }
+  if (s_last_acl_ticks > s_probe_at) {
+    s_probe_at = 0U;
+    s_probe_worked = true;
+    s_probe_fails = 0U;
+    return false;
+  }
+
+  const uint32_t age = prv_secs_since(s_probe_at);
+  if (age >= PROBE_LOG_S && !s_probe_logged) {
+    s_probe_logged = true;
+    PBL_LOG_ERR("No answer from the phone for %lu s", (unsigned long)age);
+    prv_log_counters();
+  }
+  if (age < PROBE_DEAD_S) {
+    return false;
+  }
+  s_probe_at = 0U;
+  if (!s_probe_worked) {
+    s_probe_fails++;
+    return false;
+  }
+  PBL_LOG_ERR("Data dead on a live link: restarting");
+  prv_log_counters();
+  return true;
+}
+
+static void prv_probe_phone(uint16_t conn_handle) {
+  if (s_probe_at != 0U || s_probe_fails >= PROBE_MAX_FAILS) {
+    return;
+  }
+  const uint64_t now = pbl_uptime_ticks();
+  if (ble_gattc_read(conn_handle, 1U, nullptr, nullptr) == 0) {
+    s_probe_logged = false;
+    s_probe_at = now;
+  }
 }
 
 static void prv_watch_ask(uint16_t conn_handle) {
@@ -1783,9 +1879,16 @@ static void prv_watch_work_fn(struct pbl_work *work) {
   (void)ble_gap_event_listener_register(&s_watch_listener, prv_watch_gap_event, nullptr);
 
   ble_gap_conn_foreach_handle(prv_watch_conn_cb, &conn_handle);
-  if (s_controller_state == ControllerStateReady && ble_hs_synced() &&
-      (pbl_uptime_ticks() - s_last_rx_ticks) >= quiet_ticks) {
-    prv_watch_ask(conn_handle);
+  if (s_controller_state == ControllerStateReady && ble_hs_synced()) {
+    if ((pbl_uptime_ticks() - s_last_rx_ticks) >= quiet_ticks) {
+      prv_watch_ask(conn_handle);
+    }
+    if (prv_probe_check(conn_handle)) {
+      prv_request_restart();
+    } else if (conn_handle != BLE_HS_CONN_HANDLE_NONE &&
+               (pbl_uptime_ticks() - s_last_acl_ticks) >= quiet_ticks) {
+      prv_probe_phone(conn_handle);
+    }
   }
 
   const uint64_t now = pbl_uptime_ticks();
@@ -1808,7 +1911,14 @@ static void prv_watch_work_fn(struct pbl_work *work) {
   }
 
   // Due once it has been quiet for long enough, not a whole period later.
-  const uint64_t quiet = now - PBL_MIN(now, s_last_rx_ticks);
+  if (s_probe_at != 0U) {
+    pbl_delayed_work_reschedule(&pbl_sys_workq, &s_watch_work,
+                                PBL_TICKS(PROBE_LOG_S * PBL_TICK_HZ));
+    return;
+  }
+  const uint64_t last =
+      (conn_handle == BLE_HS_CONN_HANDLE_NONE) ? s_last_rx_ticks : s_last_acl_ticks;
+  const uint64_t quiet = now - PBL_MIN(now, last);
   pbl_delayed_work_reschedule(
       &pbl_sys_workq, &s_watch_work,
       PBL_TICKS((quiet < quiet_ticks) ? quiet_ticks - quiet + 1U : quiet_ticks));
