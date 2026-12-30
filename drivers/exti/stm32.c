@@ -78,6 +78,8 @@ void exti_configure_pin(ExtiConfig cfg, ExtiTrigger trigger, ExtiHandlerCallback
 
   s_callbacks[cfg.exti_line] = cb;
 
+  // The registers are shared by all lines, some changed from interrupts.
+  pbl_irq_lock();
   if (trigger == ExtiTrigger_Rising || trigger == ExtiTrigger_RisingFalling) {
     EXTI->RTSR |= mask;
   } else {
@@ -88,18 +90,23 @@ void exti_configure_pin(ExtiConfig cfg, ExtiTrigger trigger, ExtiHandlerCallback
   } else {
     EXTI->FTSR &= ~mask;
   }
+  pbl_irq_unlock();
 }
 
 void exti_enable(ExtiConfig config) {
   const uint32_t mask = 1U << config.exti_line;
 
   EXTI->PR = mask;
+  pbl_irq_lock();
   EXTI->IMR |= mask;
+  pbl_irq_unlock();
   pbl_irq_enable(prv_irqn(config.exti_line));
 }
 
 void exti_disable(ExtiConfig config) {
+  pbl_irq_lock();
   EXTI->IMR &= ~(1U << config.exti_line);
+  pbl_irq_unlock();
   // Shared vectors stay enabled; their lines are masked individually.
   if (config.exti_line <= 4) {
     pbl_irq_disable(prv_irqn(config.exti_line));
