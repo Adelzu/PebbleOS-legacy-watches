@@ -305,7 +305,9 @@ void music_endpoint_handle_mobile_app_info_event(const PebbleRemoteAppInfoEvent 
       return;
   }
 
+#ifdef CONFIG_BT_AMS_CLIENT
   ams_music_disconnect();
+#endif
   prv_set_connected(true);
 }
 
