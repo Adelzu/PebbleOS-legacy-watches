@@ -35,7 +35,6 @@
 #include <pbl/soc/stm32/sleep.h>
 
 #include <host/ble_gap.h>
-#include <host/ble_gatt.h>
 #include <host/ble_hs.h>
 #include <host/ble_hs_hci.h>
 #include <host/ble_store.h>
@@ -1716,7 +1715,6 @@ static int prv_watch_conn_cb(uint16_t conn_handle, void *arg) {
 
 static struct ble_gap_event_listener s_watch_listener;
 static uint64_t s_link_since;
-static volatile bool s_link_failed;
 
 static uint32_t prv_secs_since(uint64_t ticks) {
   return (uint32_t)((pbl_uptime_ticks() - ticks) / PBL_TICK_HZ);
@@ -1730,7 +1728,11 @@ static uint32_t prv_secs_since(uint64_t ticks) {
 #define TEST_MIN_CHIP_UP_S 60U
 #define TEST_MAX_EARLY     3U
 
+//! When the controller that ran the last step finished was started.
+static uint64_t s_test_done_at = UINT64_MAX;
+
 static void prv_test_next(bool ended) {
+  s_test_done_at = s_cc2564_restarted_at;
   PBL_LOG_ERR("Link test %u: %s after %lu s", g_cc2564_test, ended ? "ended" : "held",
               (unsigned long)prv_secs_since(s_link_since));
   g_cc2564_test =
@@ -1740,8 +1742,10 @@ static void prv_test_next(bool ended) {
 static void prv_test_link_ended(int reason) {
   static uint8_t s_early;
 
-  // Ended by the phone, or by a restart of the controller
-  if (reason == BLE_HS_HCI_ERR(BLE_ERR_REM_USER_CONN_TERM) || reason < BLE_HS_ERR_HCI_BASE) {
+  // Ended by the phone, by a restart of the controller, or a new link that
+  // failed before the restart that starts the next step
+  if (reason == BLE_HS_HCI_ERR(BLE_ERR_REM_USER_CONN_TERM) || reason < BLE_HS_ERR_HCI_BASE ||
+      s_test_done_at == s_cc2564_restarted_at) {
     return;
   }
   if (prv_secs_since(s_cc2564_restarted_at) < TEST_MIN_CHIP_UP_S && ++s_early < TEST_MAX_EARLY) {
@@ -1765,13 +1769,6 @@ static int prv_watch_gap_event(struct ble_gap_event *event, void *arg) {
 #ifdef CONFIG_BT_CC2564_LINK_TEST
     prv_test_link_ended(event->disconnect.reason);
 #endif
-    // Unless the phone ended it, the controller may take no link until it is
-    // restarted. Once a minute at most: a phone out of range ends links too.
-    if (event->disconnect.reason != BLE_HS_HCI_ERR(BLE_ERR_REM_USER_CONN_TERM) &&
-        prv_secs_since(s_cc2564_restarted_at) >= WATCH_DOWN_MIN_S) {
-      s_link_failed = true;
-      pbl_delayed_work_reschedule(&pbl_sys_workq, &s_watch_work, PBL_NO_WAIT);
-    }
   }
   return 0;
 }
@@ -1812,12 +1809,6 @@ static void prv_watch_ask(uint16_t conn_handle) {
     PBL_LOG_ERR("CC2564 lost link %u", conn_handle);
     prv_request_restart();
   }
-
-  // Any answer will do, also an error. Without one the host ends the link
-  // after 30 s, which restarts the controller.
-  if (rc == 0 && conn_handle != BLE_HS_CONN_HANDLE_NONE) {
-    (void)ble_gattc_read(conn_handle, 1U, nullptr, nullptr);
-  }
 }
 
 static void prv_watch_work_fn(struct pbl_work *work) {
@@ -1830,25 +1821,17 @@ static void prv_watch_work_fn(struct pbl_work *work) {
   // Refused once registered
   (void)ble_gap_event_listener_register(&s_watch_listener, prv_watch_gap_event, nullptr);
 
-  if (s_link_failed) {
-    s_link_failed = false;
-    if (ble_hs_is_enabled()) {
-      prv_request_restart();
-    }
-  }
-
   ble_gap_conn_foreach_handle(prv_watch_conn_cb, &conn_handle);
 #ifdef CONFIG_BT_CC2564_LINK_TEST
   if (conn_handle != BLE_HS_CONN_HANDLE_NONE && g_cc2564_test == CC2564_TEST_CAL_FORCED &&
+      s_test_done_at != s_cc2564_restarted_at &&
       prv_secs_since(s_link_since) >= TEST_CAL_FORCED_S) {
     prv_test_next(false);
     prv_request_restart();
   }
 #endif
-  const volatile uint64_t *last =
-      (conn_handle == BLE_HS_CONN_HANDLE_NONE) ? &s_last_rx_ticks : &s_last_acl_ticks;
   if (s_controller_state == ControllerStateReady && ble_hs_synced() &&
-      (pbl_uptime_ticks() - *last) >= quiet_ticks) {
+      (pbl_uptime_ticks() - s_last_rx_ticks) >= quiet_ticks) {
     prv_watch_ask(conn_handle);
   }
 
@@ -1872,7 +1855,7 @@ static void prv_watch_work_fn(struct pbl_work *work) {
   }
 
   // Due once it has been quiet for long enough, not a whole period later.
-  const uint64_t quiet = now - PBL_MIN(now, *last);
+  const uint64_t quiet = now - PBL_MIN(now, s_last_rx_ticks);
   pbl_delayed_work_reschedule(
       &pbl_sys_workq, &s_watch_work,
       PBL_TICKS((quiet < quiet_ticks) ? quiet_ticks - quiet + 1U : quiet_ticks));
