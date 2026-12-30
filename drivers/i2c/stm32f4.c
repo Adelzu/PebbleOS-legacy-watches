@@ -8,6 +8,7 @@
 #include <pbl/drivers/gpio/stm32f4.h>
 #include <pbl/drivers/i2c/stm32f4.h>
 #include <pbl/kernel/assert.h>
+#include <pbl/kernel/delay.h>
 #include <pbl/kernel/fatal.h>
 #include <pbl/kernel/irq.h>
 #include <pbl/soc/stm32/sleep.h>
@@ -16,6 +17,9 @@
 #define I2C_NORMAL_MODE_CLOCK_SPEED_MAX 100000
 
 #define I2C_READ_WRITE_BIT 0x01
+
+//! Several times what a STOP takes at 100 kHz.
+#define STOP_TIMEOUT_US 50U
 
 //! Event expected on entry to each state.
 static const uint32_t s_guard_events[] = {
@@ -112,9 +116,18 @@ static void prv_enable(const struct pbl_i2c_bus *bus) {
   I2C_Cmd(i2c->i2c, ENABLE);
 }
 
+//! The hardware clears the bit once the STOP is on the bus. Resetting or
+//! starting the peripheral sooner cuts it off.
+static void prv_wait_stop(const struct pbl_i2c_stm32f4 *i2c) {
+  for (uint32_t us = 0U; (i2c->i2c->CR1 & I2C_CR1_STOP) != 0U && us < STOP_TIMEOUT_US; us++) {
+    pbl_busy_wait_us(1U);
+  }
+}
+
 static void prv_disable(const struct pbl_i2c_bus *bus) {
   const struct pbl_i2c_stm32f4 *i2c = prv_i2c(bus);
 
+  prv_wait_stop(i2c);
   I2C_DeInit(i2c->i2c);
   RCC_APB1PeriphClockCmd(i2c->rcc, DISABLE);
   prv_pins_input(i2c);
@@ -141,6 +154,8 @@ static int prv_start(const struct pbl_i2c_bus *bus, uint16_t addr, struct pbl_i2
       return -ENOTSUP;
     }
   }
+
+  prv_wait_stop(i2c);
 
   // A glitch can latch BUSY with the bus idle; only a reset clears it.
   if (prv_is_busy(i2c)) {
