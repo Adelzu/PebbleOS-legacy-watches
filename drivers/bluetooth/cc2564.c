@@ -59,6 +59,7 @@ PBL_LOG_MODULE_DECLARE(bt, CONFIG_BT_LOG_LEVEL);
 #define OP_VS_SLEEP_MODE      0xfd0cU
 
 #ifdef CONFIG_BT_CC2564_LINK_TEST
+#define OP_HCI_RESET        0x0c03U
 #define OP_VS_SYSTEM_STATUS 0xfe1fU
 
 volatile uint8_t g_cc2564_test;
@@ -352,6 +353,13 @@ static bool prv_run_bts(void) {
 #ifdef CONFIG_BT_CC2564_LINK_TEST
     if (opcode == OP_VS_SLEEP_MODE && len >= 6U) {
       prv_log_system_status();
+      if (cc2564_test_has(CC2564_TEST_EARLY_RESET)) {
+        static const uint8_t reset[] = {H4_CMD, OP_HCI_RESET & 0xffU, OP_HCI_RESET >> 8, 0};
+        const int reset_status = prv_command(reset, sizeof(reset), nullptr, 0U);
+        if (reset_status != 0) {
+          PBL_LOG_ERR("CC2564 reset: %d", reset_status);
+        }
+      }
       if (cc2564_test_has(CC2564_TEST_NO_SLEEP)) {
         pkt[5] = 0U;
       }

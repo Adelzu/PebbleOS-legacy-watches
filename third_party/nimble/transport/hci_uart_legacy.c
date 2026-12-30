@@ -1772,6 +1772,30 @@ static void prv_test_failed(void) {
   g_cc2564_test = (g_cc2564_test + 1U) % CC2564_TEST_NUM;
 }
 
+//! A setup may keep the phone from connecting at all.
+#define TEST_NO_LINK_S 300U
+
+//! @return whether to restart the controller, for the next setup.
+static bool prv_test_check_no_link(bool linked) {
+  static uint8_t s_setup = CC2564_TEST_NUM;
+  static uint64_t s_since;
+  static bool s_linked;
+
+  if (s_setup != g_cc2564_test) {
+    s_setup = g_cc2564_test;
+    s_since = pbl_uptime_ticks();
+    s_linked = false;
+  }
+  s_linked |= linked;
+  if (s_linked || s_test_settled || s_setup == CC2564_TEST_NONE ||
+      prv_secs_since(s_since) < TEST_NO_LINK_S) {
+    return false;
+  }
+  PBL_LOG_ERR("Link test %u: no link", s_setup);
+  g_cc2564_test = s_setup + 1U;
+  return true;
+}
+
 //! @return whether to restart the controller, for the usual setup.
 static bool prv_test_check_held(void) {
   if (s_test_settled || prv_secs_since(s_link_since) < TEST_HELD_S) {
@@ -1942,6 +1966,12 @@ static void prv_watch_work_fn(struct pbl_work *work) {
   (void)ble_gap_event_listener_register(&s_watch_listener, prv_watch_gap_event, nullptr);
 
   ble_gap_conn_foreach_handle(prv_watch_conn_cb, &conn_handle);
+#ifdef CONFIG_BT_CC2564_LINK_TEST
+  // Also when the host cannot sync
+  if (ble_hs_is_enabled() && prv_test_check_no_link(conn_handle != BLE_HS_CONN_HANDLE_NONE)) {
+    prv_request_restart();
+  }
+#endif
   if (s_controller_state == ControllerStateReady && ble_hs_synced()) {
     if ((pbl_uptime_ticks() - s_last_rx_ticks) >= quiet_ticks) {
       prv_watch_ask(conn_handle);
@@ -2132,7 +2162,7 @@ int ble_transport_to_ll_cmd_impl(void *buf) {
 #ifdef CONFIG_BT_CC2564_LINK_TEST
   const bool fresh = s_cc2564_fresh;
   s_cc2564_fresh = false;
-  if (fresh && s_last_cmd == HCI_OP_RESET && cc2564_test_has(CC2564_TEST_NO_RESET) &&
+  if (fresh && s_last_cmd == HCI_OP_RESET && cc2564_test_has(CC2564_TEST_EARLY_RESET) &&
       prv_queue_fake_reply(s_last_cmd)) {
     s_rnd_in_use_valid = false;
     ble_transport_free(buf);

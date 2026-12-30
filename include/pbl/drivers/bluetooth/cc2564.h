@@ -66,7 +66,7 @@ bool cc2564_cts_clear(void);
 #ifdef CONFIG_BT_CC2564_LINK_TEST
 /** What the next cc2564_boot() and its links run with. */
 enum cc2564_test {
-  CC2564_TEST_NO_RESET,  /**< No HCI Reset with deep sleep on, as SWRA288 asks */
+  CC2564_TEST_EARLY_RESET, /**< HCI Reset before deep sleep is on, not after (SWRA288) */
   CC2564_TEST_SLOW_LINK, /**< Stock connection interval and latency */
   CC2564_TEST_NO_SLEEP,  /**< No deep sleep */
   CC2564_TEST_ALL,       /**< The three above */
