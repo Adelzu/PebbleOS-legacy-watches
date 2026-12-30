@@ -80,9 +80,10 @@ config BT_CC2564_LINK_TEST
     bool "Find out what kills links on the CC2564"
     depends on BT_CC2564_SLEEP
     help
-      For test builds. Starts the controller as always until a link fails or
-      its data dies, then with one thing changed at a time, then with all of
-      them. The log tells which setup each link ran with.
+      For test builds. Changes one thing at a time about the controller,
+      then all of them, moving on when a link fails or its data dies. What
+      holds for an hour is checked against the usual setup once, then kept.
+      The log tells which setup each link ran with.
 
 config BT_CC2564_SLEEP_NO_STOP
     bool "Keep the host out of STOP while the controller sleeps"

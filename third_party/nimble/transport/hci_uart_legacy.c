@@ -1749,6 +1749,10 @@ static uint32_t prv_secs_since(uint64_t ticks) {
 
 //! When the controller whose setup failed was started: count it once.
 static uint64_t s_test_done_at = UINT64_MAX;
+//! The setup that held, or CC2564_TEST_NUM.
+static uint8_t s_test_good = CC2564_TEST_NUM;
+//! The usual setup was tried after it.
+static bool s_test_settled;
 
 static void prv_test_failed(void) {
   if (s_test_done_at == s_cc2564_restarted_at) {
@@ -1757,15 +1761,31 @@ static void prv_test_failed(void) {
   s_test_done_at = s_cc2564_restarted_at;
   PBL_LOG_ERR("Link test %u: failed after %lu s", g_cc2564_test,
               (unsigned long)prv_secs_since(s_link_since));
+  if (!s_test_settled && s_test_good != CC2564_TEST_NUM) {
+    // The usual setup fails and that one held.
+    g_cc2564_test = s_test_good;
+    s_test_settled = true;
+    return;
+  }
+  s_test_settled = false;
+  s_test_good = CC2564_TEST_NUM;
   g_cc2564_test = (g_cc2564_test + 1U) % CC2564_TEST_NUM;
 }
 
-static void prv_test_check_held(void) {
-  static uint64_t s_logged_for;
-  if (s_logged_for != s_link_since && prv_secs_since(s_link_since) >= TEST_HELD_S) {
-    s_logged_for = s_link_since;
-    PBL_LOG_ERR("Link test %u: held for an hour", g_cc2564_test);
+//! @return whether to restart the controller, for the usual setup.
+static bool prv_test_check_held(void) {
+  if (s_test_settled || prv_secs_since(s_link_since) < TEST_HELD_S) {
+    return false;
   }
+  PBL_LOG_ERR("Link test %u: held for an hour", g_cc2564_test);
+  if (g_cc2564_test == CC2564_TEST_NONE) {
+    s_test_settled = true;
+    return false;
+  }
+  s_test_good = g_cc2564_test;
+  g_cc2564_test = CC2564_TEST_NONE;
+  s_test_done_at = s_cc2564_restarted_at;
+  return true;
 }
 #endif
 
@@ -1927,8 +1947,8 @@ static void prv_watch_work_fn(struct pbl_work *work) {
       prv_watch_ask(conn_handle);
     }
 #ifdef CONFIG_BT_CC2564_LINK_TEST
-    if (conn_handle != BLE_HS_CONN_HANDLE_NONE) {
-      prv_test_check_held();
+    if (conn_handle != BLE_HS_CONN_HANDLE_NONE && prv_test_check_held()) {
+      prv_request_restart();
     }
 #endif
     if (prv_probe_check(conn_handle)) {
