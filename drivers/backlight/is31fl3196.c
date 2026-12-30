@@ -14,6 +14,7 @@
 #include <pbl/drivers/gpio.h>
 #include <pbl/drivers/i2c.h>
 #include <pbl/drivers/status_led.h>
+#include <pbl/kernel/delay.h>
 #include <pbl/logging/logging.h>
 #include <pbl/util/misc.h>
 
@@ -38,6 +39,12 @@ PBL_LOG_MODULE_DEFINE(driver_backlight_is31fl3196, CONFIG_DRIVER_BACKLIGHT_LOG_L
 // Any value latches the PWM registers or resets the chip
 #define IS31FL3196_LATCH 0xAAU
 
+// The rising edge of SDB resets the chip's I2C, which must be idle for 10 us
+// around it (IS31FL3196A data sheet).
+#define SDB_SETTLE_US 200U
+
+#define WRITE_ATTEMPTS 3U
+
 // Status LED colors (0xRRGGBB, of 255): dim, as the LED stays lit while
 // charging
 #define STATUS_LED_COLOR_CHARGING      0x0F2300U
@@ -45,11 +52,37 @@ PBL_LOG_MODULE_DEFINE(driver_backlight_is31fl3196, CONFIG_DRIVER_BACKLIGHT_LOG_L
 
 static const struct pbl_is31fl3196 *s_dev;
 static bool s_initialized;
+static bool s_enabled;
 static uint8_t s_brightness;
 static uint32_t s_status_color;
 
+static void prv_enable(bool enable) {
+  if (enable == s_enabled) {
+    return;
+  }
+
+  s_enabled = enable;
+  pbl_gpio_set(&s_dev->sdb, enable);
+  if (enable) {
+    pbl_busy_wait_us(SDB_SETTLE_US);
+  }
+}
+
 static bool prv_write_register(uint8_t reg, uint8_t value) {
-  return pbl_i2c_reg_write_byte(&s_dev->i2c, reg, value) == 0;
+  for (uint32_t attempt = 1U; attempt <= WRITE_ATTEMPTS; attempt++) {
+    const int ret = pbl_i2c_reg_write_byte(&s_dev->i2c, reg, value);
+    if (ret == 0) {
+      return true;
+    }
+    PBL_LOG_ERR("IS31FL3196 write %lu of register 0x%02x failed (%d)", (unsigned long)attempt, reg,
+                ret);
+    if (ret == -ETIMEDOUT) {
+      // Took a second: more of them would trip the task watchdog
+      break;
+    }
+  }
+
+  return false;
 }
 
 // Writes OUT1-3 or OUT4-6 from 0xRRGGBB (OUTn+0 = red) and latches them.
@@ -58,19 +91,15 @@ static void prv_write_outputs(uint8_t first_reg, uint32_t rgb) {
     return;
   }
 
-  pbl_gpio_set(&s_dev->sdb, true);
+  prv_enable(true);
 
-  bool ret = true;
-  for (int i = 0; i < 3; i++) {
-    ret &= prv_write_register(first_reg + i, (uint8_t)(rgb >> (16 - 8 * i)));
-  }
-  ret &= prv_write_register(IS31FL3196_REG_DATA_UPDATE, IS31FL3196_LATCH);
-  if (!ret) {
-    PBL_LOG_ERR("IS31FL3196 write failed (i2c)");
-  }
+  (void)(prv_write_register(first_reg, (uint8_t)(rgb >> 16)) &&
+         prv_write_register(first_reg + 1U, (uint8_t)(rgb >> 8)) &&
+         prv_write_register(first_reg + 2U, (uint8_t)rgb) &&
+         prv_write_register(IS31FL3196_REG_DATA_UPDATE, IS31FL3196_LATCH));
 
   if (s_brightness == 0U && s_status_color == 0U) {
-    pbl_gpio_set(&s_dev->sdb, false);
+    prv_enable(false);
   }
 }
 
@@ -78,7 +107,7 @@ static int prv_init(const struct pbl_backlight *bl) {
   s_dev = PBL_CONTAINER_OF(bl, const struct pbl_is31fl3196, backlight);
 
   pbl_gpio_configure(&s_dev->sdb, PBL_GPIO_OUTPUT_INACTIVE);
-  pbl_gpio_set(&s_dev->sdb, true);
+  prv_enable(true);
 
   // A missing controller must not be fatal: a dark backlight beats a boot
   // loop.
@@ -95,7 +124,7 @@ static int prv_init(const struct pbl_backlight *bl) {
     }
   }
 
-  pbl_gpio_set(&s_dev->sdb, false);
+  prv_enable(false);
 
   // A dark backlight beats a boot loop, so the device stays usable either way.
   return 0;
