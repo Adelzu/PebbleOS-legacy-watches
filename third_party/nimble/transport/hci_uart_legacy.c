@@ -1722,6 +1722,36 @@ static uint32_t prv_secs_since(uint64_t ticks) {
   return (uint32_t)((pbl_uptime_ticks() - ticks) / PBL_TICK_HZ);
 }
 
+#ifdef CONFIG_BT_CC2564_LINK_TEST
+//! Forced calibration ends the link within minutes, or it is not the cause.
+#define TEST_CAL_FORCED_S 360U
+//! A link that ends before the first forced calibration tells nothing, unless
+//! none gets further.
+#define TEST_MIN_CHIP_UP_S 60U
+#define TEST_MAX_EARLY     3U
+
+static void prv_test_next(bool ended) {
+  PBL_LOG_ERR("Link test %u: %s after %lu s", g_cc2564_test, ended ? "ended" : "held",
+              (unsigned long)prv_secs_since(s_link_since));
+  g_cc2564_test =
+      (g_cc2564_test + 1U < CC2564_TEST_NUM) ? g_cc2564_test + 1U : CC2564_TEST_CAL_OFF;
+}
+
+static void prv_test_link_ended(int reason) {
+  static uint8_t s_early;
+
+  // Ended by the phone, or by a restart of the controller
+  if (reason == BLE_HS_HCI_ERR(BLE_ERR_REM_USER_CONN_TERM) || reason < BLE_HS_ERR_HCI_BASE) {
+    return;
+  }
+  if (prv_secs_since(s_cc2564_restarted_at) < TEST_MIN_CHIP_UP_S && ++s_early < TEST_MAX_EARLY) {
+    return;
+  }
+  s_early = 0U;
+  prv_test_next(true);
+}
+#endif
+
 static int prv_watch_gap_event(struct ble_gap_event *event, void *arg) {
   if (event->type == BLE_GAP_EVENT_CONNECT && event->connect.status == 0) {
     s_link_since = pbl_uptime_ticks();
@@ -1732,6 +1762,9 @@ static int prv_watch_gap_event(struct ble_gap_event *event, void *arg) {
                 (unsigned long)prv_secs_since(s_cc2564_restarted_at),
                 (unsigned long)prv_secs_since(s_last_acl_ticks), event->disconnect.conn.conn_itvl,
                 event->disconnect.conn.conn_latency);
+#ifdef CONFIG_BT_CC2564_LINK_TEST
+    prv_test_link_ended(event->disconnect.reason);
+#endif
     // Unless the phone ended it, the controller may take no link until it is
     // restarted. Once a minute at most: a phone out of range ends links too.
     if (event->disconnect.reason != BLE_HS_HCI_ERR(BLE_ERR_REM_USER_CONN_TERM) &&
@@ -1805,6 +1838,13 @@ static void prv_watch_work_fn(struct pbl_work *work) {
   }
 
   ble_gap_conn_foreach_handle(prv_watch_conn_cb, &conn_handle);
+#ifdef CONFIG_BT_CC2564_LINK_TEST
+  if (conn_handle != BLE_HS_CONN_HANDLE_NONE && g_cc2564_test == CC2564_TEST_CAL_FORCED &&
+      prv_secs_since(s_link_since) >= TEST_CAL_FORCED_S) {
+    prv_test_next(false);
+    prv_request_restart();
+  }
+#endif
   const volatile uint64_t *last =
       (conn_handle == BLE_HS_CONN_HANDLE_NONE) ? &s_last_rx_ticks : &s_last_acl_ticks;
   if (s_controller_state == ControllerStateReady && ble_hs_synced() &&

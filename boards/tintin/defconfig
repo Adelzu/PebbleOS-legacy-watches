@@ -45,6 +45,7 @@ CONFIG_BT_CONTROLLER_DIAGNOSTICS=n
 CONFIG_NIMBLE_HCI_UART_STM32=y
 CONFIG_BT_CONTROLLER_CC2564=y
 CONFIG_BT_CC2564_BTS_RESOURCE=y
+CONFIG_BT_CC2564_LINK_TEST=y
 CONFIG_NIMBLE_BLE_TRANSPORT_ISO_COUNT=0
 # Discardable events are advertising reports, which a peripheral never gets;
 # they only back up the 16 regular event buffers here.
