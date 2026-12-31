@@ -80,9 +80,9 @@ config BT_CC2564_LINK_TEST
     bool "Find out what kills links on the CC2564A after 10 minutes"
     depends on BT_CC2564_SLEEP
     help
-      For test builds. Changes one thing at a time, moving on when a link
-      fails or its data dies, and keeps what holds for 20 minutes. The last
-      setup restarts the controller before the 10 minutes are up.
+      For test builds. Logs each new channel map of the phone. Runs links
+      without peripheral latency, then renews them before the 10 minutes are
+      up, first without and then with a restart of the controller.
 
 config BT_CC2564_SLEEP_NO_STOP
     bool "Keep the host out of STOP while the controller sleeps"

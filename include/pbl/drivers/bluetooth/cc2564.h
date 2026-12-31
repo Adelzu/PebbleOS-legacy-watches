@@ -64,20 +64,15 @@ void cc2564_cts_wake_disable(void);
 bool cc2564_cts_clear(void);
 
 #ifdef CONFIG_BT_CC2564_LINK_TEST
-/** What the next cc2564_boot() and its links run with. */
+/** What links run with. */
 enum cc2564_test {
-  CC2564_TEST_ADVERT_FIX, /**< The stock firmware's check after advertising stops */
-  CC2564_TEST_LE_AWAKE,   /**< The LE core never sleeps */
-  CC2564_TEST_PAGE_SCAN,  /**< Classic page scan on, as the stock firmware had */
-  CC2564_TEST_CALIBRATE,  /**< Radio calibration every minute */
-  CC2564_TEST_UPDATE,     /**< New connection parameters every 4 minutes */
-  CC2564_TEST_RENEW,      /**< Restart before 10 minutes */
+  CC2564_TEST_LATENCY_0, /**< Slow interval, but no peripheral latency */
+  CC2564_TEST_RECONNECT, /**< A new link before 10 minutes, same controller start */
+  CC2564_TEST_RESTART,   /**< A controller restart before 10 minutes */
   CC2564_TEST_NUM,
 };
 
 extern volatile uint8_t g_cc2564_test;
-/** The chip is a CC2564A (ROM 6.15): its memory addresses are known. */
-extern volatile bool g_cc2564_is_a;
 #endif
 
 /** @brief How far the last boot got, for diagnostics. */
