@@ -31,6 +31,7 @@
 #ifdef CONFIG_BT_CONTROLLER_CC2564
 #include <pbl/bluetooth/le_crypto.h>
 #include <pbl/drivers/bluetooth/cc2564.h>
+#include <pbl/settings/settings.h>
 #include <pbl/drivers/rtc.h>
 #include <pbl/soc/stm32/sleep.h>
 
@@ -1758,7 +1759,7 @@ static uint32_t prv_secs_since(uint64_t ticks) {
 #define TEST_HELD_S    1500U
 #define TEST_NO_LINK_S 300U
 #define TEST_PERIOD_S  5U
-#define TEST_ASK_S     ((g_cc2564_test == CC2564_TEST_PHONE || g_cc2564_test == CC2564_TEST_GOOD) ? 10U : 300U)
+#define TEST_ASK_S     (cc2564_test_has(CC2564_TEST_PHONE) ? 10U : 300U)
 #define OP_WRITE_LE_HOST_SUPPORT 0x0c6dU
 
 extern int ble_hs_hci_cmd_tx(uint16_t opcode, const void *cmd, uint8_t cmd_len, void *rsp,
@@ -1766,43 +1767,196 @@ extern int ble_hs_hci_cmd_tx(uint16_t opcode, const void *cmd, uint8_t cmd_len, 
 
 //! The setup held on this link.
 static bool s_test_held;
-//! When the controller whose setup failed was started: count it once.
-static uint64_t s_test_done_at = UINT64_MAX;
 static uint32_t s_map_changes;
 static uint64_t s_map_changed_at;
 
-static void prv_test_failed(void) {
-  if (s_test_done_at == s_cc2564_restarted_at) {
-    return;
+#define TEST_FILE      "/bt_linktest"
+#define TEST_FILE_SIZE 1024U
+#define TEST_VERSION   1U
+#define TEST_STEPS     7U
+#define TEST_LOST_MAX  5U
+#define TEST_NO_LINKS  3U
+#define TEST_REPEAT_S  900U
+#define TEST_AS_LITE_6 (CC2564_TEST_PHONE | CC2564_TEST_CHIP)
+
+static const struct {
+  const char *name;
+  uint8_t setup;
+} s_test_steps[TEST_STEPS] = {
+  {"latency 0", CC2564_TEST_LATENCY_0},
+  {"one clock cmd", CC2564_TEST_CLOCK},
+  {"stock sleep", CC2564_TEST_SLEEP},
+  {"stock start", CC2564_TEST_START},
+  {"all four",
+   CC2564_TEST_LATENCY_0 | CC2564_TEST_CLOCK | CC2564_TEST_SLEEP | CC2564_TEST_START},
+  {"ask phone", CC2564_TEST_PHONE},
+  {"ask chip", CC2564_TEST_CHIP},
+};
+//! Steps by what they should cost the battery, least first.
+static const uint8_t s_test_order[TEST_STEPS] = {1U, 3U, 2U, 0U, 4U, 6U, 5U};
+
+enum {
+  TestNotRun,
+  TestHeld,
+  TestDead,   //!< Data died on a live link
+  TestLost,   //!< Links kept ending, each time until a controller restart
+  TestNoLink, //!< The phone connects, but not with this setup
+  TestLater,  //!< Held, but data died once it was chosen
+};
+
+//! Kept in flash, to go on after a reboot.
+static struct {
+  uint8_t version;
+  uint8_t step;
+  uint8_t setup;
+  uint8_t strikes;
+  struct {
+    uint8_t how;
+    uint8_t lost;
+    uint16_t secs;
+  } result[TEST_STEPS];
+} s_test = {.version = TEST_VERSION, .setup = CC2564_TEST_LATENCY_0};
+static bool s_test_save;
+static bool s_test_restart;
+//! Waiting for the phone as without the test.
+static bool s_test_parked;
+//! The phone was there just before.
+static bool s_test_unparked;
+//! A link ended, with the controller started at this time.
+static volatile uint64_t s_test_lost_at = UINT64_MAX;
+
+static void prv_test_use(uint8_t setup) {
+  s_test.setup = setup;
+  s_test.strikes = 0U;
+  s_test_parked = false;
+  s_test_unparked = false;
+  s_test_lost_at = UINT64_MAX;
+  g_cc2564_test = setup;
+  s_test_save = true;
+  s_test_restart = true;
+}
+
+static void prv_test_load(void) {
+  struct pbl_settings_file file;
+  typeof(s_test) stored;
+
+  if (pbl_settings_open(&file, TEST_FILE, TEST_FILE_SIZE) == 0) {
+    if (pbl_settings_get(&file, "s", 1U, &stored, sizeof(stored)) == 0 &&
+        stored.version == TEST_VERSION && stored.step <= TEST_STEPS) {
+      s_test = stored;
+    }
+    pbl_settings_close(&file);
   }
-  s_test_done_at = s_cc2564_restarted_at;
-  PBL_LOG_ERR("Link test %u: failed after %lu s, %lu map changes, last %lu s ago", g_cc2564_test,
-              (unsigned long)prv_secs_since(s_link_since), (unsigned long)s_map_changes,
-              (unsigned long)prv_secs_since(s_map_changed_at));
-  if (g_cc2564_test < CC2564_TEST_GOOD) {
-    g_cc2564_test++;
+  g_cc2564_test = s_test.setup;
+}
+
+static void prv_test_store(void) {
+  struct pbl_settings_file file;
+  int ret;
+
+  s_test_save = false;
+  ret = pbl_settings_open(&file, TEST_FILE, TEST_FILE_SIZE);
+  if (ret == 0) {
+    ret = pbl_settings_set(&file, "s", 1U, &s_test, sizeof(s_test));
+    pbl_settings_close(&file);
+  }
+  if (ret != 0) {
+    PBL_LOG_ERR("Link test not stored: %d", ret);
   }
 }
 
-//! A setup may keep the phone from connecting at all.
-//! @return whether to restart the controller, for the next setup.
-static bool prv_test_check_no_link(bool linked) {
-  static uint8_t s_setup = CC2564_TEST_NUM;
-  static uint64_t s_since;
-  static bool s_linked;
+//! Again and again, as the log keeps only the latest lines.
+static void prv_test_log(void) {
+  static const char *const s_how[] = {"not run", "HELD",    "data died",
+                                      "links lost", "no link", "held, died later"};
 
-  if (s_setup != g_cc2564_test) {
-    s_setup = g_cc2564_test;
+  for (size_t i = 0U; i < TEST_STEPS; i++) {
+    PBL_LOG_ERR("Result %u/7 %s: %s, %u s, %u lost", (unsigned)i + 1U, s_test_steps[i].name,
+                s_how[s_test.result[i].how], s_test.result[i].secs, s_test.result[i].lost);
+  }
+  PBL_LOG_ERR("Link test: %s %u, setup %02x", (s_test.step < TEST_STEPS) ? "running" : "done",
+              s_test.step + 1U, s_test.setup);
+}
+
+//! Stay with the cheapest that held, or with what lite.6 did.
+static void prv_test_choose(void) {
+  uint8_t setup = TEST_AS_LITE_6;
+
+  for (size_t i = 0U; i < TEST_STEPS; i++) {
+    if (s_test.result[s_test_order[i]].how == TestHeld) {
+      setup = s_test_steps[s_test_order[i]].setup;
+      break;
+    }
+  }
+  prv_test_use(setup);
+}
+
+static void prv_test_finish(uint8_t how, uint32_t secs) {
+  s_test.result[s_test.step].how = how;
+  s_test.result[s_test.step].secs = (uint16_t)PBL_MIN(secs, UINT16_MAX);
+  s_test.step++;
+  if (s_test.step < TEST_STEPS) {
+    prv_test_use(s_test_steps[s_test.step].setup);
+  } else {
+    prv_test_choose();
+  }
+  prv_test_log();
+}
+
+static void prv_test_failed(void) {
+  const uint32_t age = prv_secs_since(s_link_since);
+
+  PBL_LOG_ERR("Link test: %02x failed after %lu s, %lu map changes, last %lu s ago", g_cc2564_test,
+              (unsigned long)age, (unsigned long)s_map_changes,
+              (unsigned long)prv_secs_since(s_map_changed_at));
+  if (s_test.step < TEST_STEPS) {
+    prv_test_finish(TestDead, age);
+    return;
+  }
+  for (size_t i = 0U; i < TEST_STEPS; i++) {
+    if (s_test_steps[i].setup == s_test.setup) {
+      s_test.result[i].how = TestLater;
+      s_test.result[i].secs = (uint16_t)PBL_MIN(age, UINT16_MAX);
+      prv_test_choose();
+      prv_test_log();
+      return;
+    }
+  }
+}
+
+static void prv_test_strike(uint8_t how) {
+  s_test.strikes++;
+  s_test_save = true;
+  if (s_test.strikes >= ((how == TestLost) ? TEST_LOST_MAX : TEST_NO_LINKS)) {
+    prv_test_finish(how, 0U);
+  }
+}
+
+//! The phone may be away, or the setup keep it from connecting. To tell, wait
+//! for it as without the test: only if it comes then, it was the setup.
+static void prv_test_check_no_link(bool linked) {
+  static uint64_t s_since;
+
+  if (linked || s_since == 0U || s_test_restart) {
     s_since = pbl_uptime_ticks();
-    s_linked = false;
+    return;
   }
-  s_linked |= linked;
-  if (s_linked || s_setup == CC2564_TEST_GOOD || prv_secs_since(s_since) < TEST_NO_LINK_S) {
-    return false;
+  if (s_test_parked || s_test.step >= TEST_STEPS || prv_secs_since(s_since) < TEST_NO_LINK_S) {
+    return;
   }
-  PBL_LOG_ERR("Link test %u: no link", s_setup);
-  g_cc2564_test = s_setup + 1U;
-  return true;
+  PBL_LOG_ERR("Link test: no link with %02x", g_cc2564_test);
+  s_since = pbl_uptime_ticks();
+  if (s_test_unparked) {
+    s_test_unparked = false;
+    const uint8_t step = s_test.step;
+    prv_test_strike(TestNoLink);
+    if (s_test.step != step) {
+      return;
+    }
+  }
+  s_test_parked = true;
+  g_cc2564_test = 0U;
+  s_test_restart = true;
 }
 
 //! On a link. @return whether to restart the controller.
@@ -1816,11 +1970,29 @@ static bool prv_test_on_link(uint16_t conn_handle) {
     s_test_held = false;
     s_map_changes = 0U;
     s_map_changed_at = s_link_since;
+    if (s_test_parked) {
+      s_test_parked = false;
+      s_test_unparked = true;
+      g_cc2564_test = s_test.setup;
+      return true;
+    }
+    s_test_unparked = false;
+    // A phone that was only out of reach needs no controller restart.
+    const bool lost = s_test_lost_at != UINT64_MAX && s_test_lost_at != s_cc2564_restarted_at;
+    s_test_lost_at = UINT64_MAX;
+    if (lost && s_test.step < TEST_STEPS) {
+      s_test.result[s_test.step].lost++;
+      const uint8_t step = s_test.step;
+      prv_test_strike(TestLost);
+      if (s_test.step != step) {
+        return true;
+      }
+    }
   }
   const uint32_t age = prv_secs_since(s_link_since);
 
   // The phone changes the channel map with link layer requests.
-  if (g_cc2564_test >= CC2564_TEST_CHIP && ble_hs_hci_read_chan_map(conn_handle, map) == 0 &&
+  if (cc2564_test_has(CC2564_TEST_CHIP) && ble_hs_hci_read_chan_map(conn_handle, map) == 0 &&
       memcmp(map, s_map, sizeof(map)) != 0) {
     memcpy(s_map, map, sizeof(map));
     s_map_changes++;
@@ -1829,13 +2001,13 @@ static bool prv_test_on_link(uint16_t conn_handle) {
                 (unsigned long)age, map[4], map[3], map[2], map[1], map[0]);
   }
 
-  if (!s_test_held && age >= TEST_HELD_S && s_probe_at == 0U) {
+  // Only with data from the phone since its last question
+  if (!s_test_held && age >= TEST_HELD_S && s_probe_at == 0U &&
+      prv_secs_since(s_last_acl_ticks) <= TEST_ASK_S + TEST_PERIOD_S) {
     s_test_held = true;
-    PBL_LOG_ERR("Link test %u: held for 25 minutes", g_cc2564_test);
-    if (g_cc2564_test == CC2564_TEST_PHONE || g_cc2564_test == CC2564_TEST_CHIP) {
-      s_test_done_at = s_cc2564_restarted_at;
-      g_cc2564_test++;
-      return true;
+    PBL_LOG_ERR("Link test: %02x held for 25 minutes", g_cc2564_test);
+    if (s_test.step < TEST_STEPS) {
+      prv_test_finish(TestHeld, age);
     }
   }
   return false;
@@ -1848,7 +2020,7 @@ static int prv_watch_gap_event(struct ble_gap_event *event, void *arg) {
     s_last_acl_ticks = s_link_since;
     s_probe_at = 0U;
 #ifdef CONFIG_BT_CC2564_LINK_TEST
-    PBL_LOG_ERR("Link up, setup %u", g_cc2564_test);
+    PBL_LOG_ERR("Link up, setup %02x", g_cc2564_test);
     pbl_delayed_work_reschedule(&pbl_sys_workq, &s_watch_work, PBL_NO_WAIT);
 #endif
 #ifdef CONFIG_BT_CC2564_LINK_TEST
@@ -1867,10 +2039,10 @@ static int prv_watch_gap_event(struct ble_gap_event *event, void *arg) {
 #ifdef CONFIG_BT_CC2564_LINK_TEST
     // A minute: links that never worked tell nothing. A phone that leaves
     // looks the same, see the time without data.
-    if (!s_test_held && event->disconnect.reason >= BLE_HS_ERR_HCI_BASE &&
+    if (event->disconnect.reason >= BLE_HS_ERR_HCI_BASE &&
         event->disconnect.reason != BLE_HS_HCI_ERR(BLE_ERR_REM_USER_CONN_TERM) &&
         prv_secs_since(s_link_since) >= 60U) {
-      prv_test_failed();
+      s_test_lost_at = s_cc2564_restarted_at;
     }
 #endif
   }
@@ -2013,8 +2185,22 @@ static void prv_watch_work_fn(struct pbl_work *work) {
   ble_gap_conn_foreach_handle(prv_watch_conn_cb, &conn_handle);
 #ifdef CONFIG_BT_CC2564_LINK_TEST
   // Also when the host cannot sync
-  if (ble_hs_is_enabled() && prv_test_check_no_link(conn_handle != BLE_HS_CONN_HANDLE_NONE)) {
-    prv_request_restart();
+  if (ble_hs_is_enabled()) {
+    prv_test_check_no_link(conn_handle != BLE_HS_CONN_HANDLE_NONE);
+  }
+  static uint64_t s_logged_at;
+  if (s_logged_at == 0U || prv_secs_since(s_logged_at) >= TEST_REPEAT_S) {
+    s_logged_at = pbl_uptime_ticks();
+    prv_test_log();
+  }
+  if (s_test_save) {
+    prv_test_store();
+  }
+  if (s_test_restart) {
+    s_test_restart = false;
+    if (s_controller_state == ControllerStateReady) {
+      prv_request_restart();
+    }
   }
 #endif
   if (s_controller_state == ControllerStateReady && ble_hs_synced()) {
@@ -2024,20 +2210,24 @@ static void prv_watch_work_fn(struct pbl_work *work) {
       s_le_host_set_for = s_cc2564_restarted_at;
       static const uint8_t le_host[] = {1, 0};
       const int rc = ble_hs_hci_cmd_tx(OP_WRITE_LE_HOST_SUPPORT, le_host, sizeof(le_host), nullptr, 0U);
-      PBL_LOG_ERR("CC2564 test %u: LE host %d", g_cc2564_test, rc);
+      PBL_LOG_ERR("CC2564 test %02x: LE host %d", g_cc2564_test, rc);
     }
     if (conn_handle != BLE_HS_CONN_HANDLE_NONE && prv_test_on_link(conn_handle)) {
-      prv_request_restart();
+      s_test_restart = true;
     }
 #endif
     // Leave the controller of a quiet link alone, except as lite.6 did.
     if ((pbl_uptime_ticks() - s_last_rx_ticks) >= quiet_ticks &&
-        (conn_handle == BLE_HS_CONN_HANDLE_NONE || g_cc2564_test >= CC2564_TEST_CHIP)) {
+        (conn_handle == BLE_HS_CONN_HANDLE_NONE || cc2564_test_has(CC2564_TEST_CHIP))) {
       prv_watch_ask(conn_handle);
     }
     if (prv_probe_check(conn_handle)) {
 #ifdef CONFIG_BT_CC2564_LINK_TEST
       prv_test_failed();
+      if (s_test_save) {
+        prv_test_store();
+      }
+      s_test_restart = false;
 #endif
       prv_request_restart();
     } else if (conn_handle != BLE_HS_CONN_HANDLE_NONE &&
@@ -2089,6 +2279,9 @@ static void prv_watch_work_fn(struct pbl_work *work) {
 void ble_transport_ll_init(void) {
   hci_h4_sm_init(&s_hci_h4sm, &s_hci_h4_allocs_from_ll, prv_hci_frame_cb);
   ble_transport_register_put_acl_from_ll_cb(prv_acl_put_signal);
+#ifdef CONFIG_BT_CC2564_LINK_TEST
+  prv_test_load(); // before the controller starts
+#endif
 
   struct pbl_thread_attr attr = {
     .name = "NimbleHCI",
