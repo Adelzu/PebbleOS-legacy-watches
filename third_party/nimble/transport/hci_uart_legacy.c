@@ -634,9 +634,46 @@ static void prv_note_evt(struct ble_hci_ev *ev) {
   }
 }
 
+#ifdef CONFIG_BT_CONTROLLER_CC2564
+//! The host gives a command 2 s. It would take a reply that comes later for the
+//! next command's, that one's for the one after, and never sync again. Drop it,
+//! a little early so that none slips in as the host gives up.
+#define CMD_REPLY_MAX_MS 1900U
+
+static volatile uint64_t s_last_cmd_ticks;
+
+static bool prv_is_stale_reply(const struct ble_hci_ev *ev) {
+  uint16_t opcode;
+
+  if (ev->opcode == BLE_HCI_EVCODE_COMMAND_COMPLETE && ev->length >= 3U) {
+    opcode = ev->data[1] | (ev->data[2] << 8);
+  } else if (ev->opcode == BLE_HCI_EVCODE_COMMAND_STATUS && ev->length >= 4U) {
+    opcode = ev->data[2] | (ev->data[3] << 8);
+  } else {
+    return false;
+  }
+  if (opcode == BLE_HCI_OPCODE_NOP) {
+    return false;
+  }
+  const uint32_t age_ms =
+      (uint32_t)(((pbl_uptime_ticks() - s_last_cmd_ticks) * 1000U) / PBL_TICK_HZ);
+  if (opcode == s_last_cmd && age_ms < CMD_REPLY_MAX_MS) {
+    return false;
+  }
+  PBL_LOG_ERR("Late HCI reply %04x: last cmd %04x %lu ms ago", opcode, s_last_cmd,
+              (unsigned long)age_ms);
+  return true;
+}
+#endif
+
 static int prv_hci_frame_cb(uint8_t pkt_type, void *data) {
   switch (pkt_type) {
     case HCI_H4_EVT:
+#ifdef CONFIG_BT_CONTROLLER_CC2564
+      if (prv_is_stale_reply(data)) {
+        return -1; // freed by the caller
+      }
+#endif
       prv_note_evt(data);
       return ble_transport_to_hs_evt(data);
     case HCI_H4_ACL:
@@ -1731,6 +1768,9 @@ int ble_transport_to_ll_cmd_impl(void *buf) {
   uint8_t type = HCI_H4_CMD;
 
   s_last_cmd = le16toh(cmd->opcode);
+#ifdef CONFIG_BT_CONTROLLER_CC2564
+  s_last_cmd_ticks = pbl_uptime_ticks();
+#endif
 #ifdef CONFIG_BT_CONTROLLER_DA1468X
   if (s_last_cmd == BLE_HCI_OP(BLE_HCI_OGF_CTLR_BASEBAND, BLE_HCI_OCF_CB_RESET)) {
     prv_acl_track_reset();
