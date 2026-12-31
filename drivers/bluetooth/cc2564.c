@@ -35,6 +35,7 @@
 #include <pbl/soc/stm32/regs.h>
 #include <pbl/soc/stm32/sleep.h>
 #include <pbl/util/math.h>
+#include <pbl/util/size.h>
 
 #ifdef CONFIG_BT_CC2564_BTS_RESOURCE
 #include <resource/resource.h>
@@ -59,6 +60,10 @@ PBL_LOG_MODULE_DECLARE(bt, CONFIG_BT_LOG_LEVEL);
 #define OP_VS_SLEEP_MODE      0xfd0cU
 
 #ifdef CONFIG_BT_CC2564_LINK_TEST
+#define OP_VS_FAST_CLOCK     0xfd1cU
+#define OP_VS_HCILL          0xfd2bU
+#define OP_VS_FEATURES       0xff26U
+
 volatile uint8_t g_cc2564_test;
 #endif
 
@@ -278,6 +283,22 @@ static uint32_t prv_le32(const uint8_t *p) {
   return p[0] | (p[1] << 8) | (p[2] << 16) | ((uint32_t)p[3] << 24);
 }
 
+#ifdef CONFIG_BT_CC2564_LINK_TEST
+static void prv_disable_voice_features(void) {
+  static const uint8_t bits[][2] = {{3, 7}, {4, 0}, {4, 1}, {5, 5}, {5, 6}, {5, 7}};
+
+  for (size_t i = 0U; i < PBL_ARRAY_SIZE(bits); i++) {
+    const uint8_t cmd[] = {
+      H4_CMD, OP_VS_FEATURES & 0xffU, OP_VS_FEATURES >> 8, 3, bits[i][0], bits[i][1], 0,
+    };
+    const int status = prv_command(cmd, sizeof(cmd), nullptr, 0U);
+    if (status != 0) {
+      PBL_LOG_ERR("CC2564 feature %u.%u: %d", bits[i][0], bits[i][1], status);
+    }
+  }
+}
+#endif
+
 //! Replay the init script. @return false on the first failed command.
 static bool prv_run_bts(void) {
   const size_t size = prv_bts_size();
@@ -331,6 +352,21 @@ static bool prv_run_bts(void) {
     else if (opcode == OP_VS_SLEEP_MODE && len >= 6U) {
       // Deep sleep (eHCILL) off; big sleep as the script sets it.
       pkt[5] = 0U;
+    }
+#endif
+
+#ifdef CONFIG_BT_CC2564_LINK_TEST
+    // What the stock firmware sent after the same patch
+    if (cc2564_test_has(CC2564_TEST_STOCK_START)) {
+      if (opcode == OP_VS_FAST_CLOCK && len >= 5U && pkt[4] == 0x01U) {
+        continue;
+      }
+      if (opcode == OP_VS_HCILL && len >= 5U) {
+        prv_disable_voice_features();
+        pkt[4] = 0x50U;
+      } else if (opcode == OP_VS_SLEEP_MODE && len >= 12U) {
+        pkt[11] = 0U;
+      }
     }
 #endif
 

@@ -74,7 +74,7 @@ static const struct params *prv_params(enum pbl_bt_response_time_state state) {
     .supervision_timeout = 600,
   };
 
-  if (state == PBL_BT_RESPONSE_TIME_MAX && g_cc2564_test == CC2564_TEST_LATENCY_0) {
+  if (state == PBL_BT_RESPONSE_TIME_MAX && cc2564_test_has(CC2564_TEST_LATENCY_0)) {
     return &s_no_latency;
   }
 #endif

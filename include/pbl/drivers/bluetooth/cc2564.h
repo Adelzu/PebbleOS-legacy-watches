@@ -64,15 +64,22 @@ void cc2564_cts_wake_disable(void);
 bool cc2564_cts_clear(void);
 
 #ifdef CONFIG_BT_CC2564_LINK_TEST
-/** What links run with. */
+/** What the next cc2564_boot() and its links run with. */
 enum cc2564_test {
+  CC2564_TEST_NO_FEATURES, /**< Don't ask for the phone's features on connecting */
   CC2564_TEST_LATENCY_0, /**< Slow interval, but no peripheral latency */
+  CC2564_TEST_STOCK_START, /**< The stock firmware's commands after the patch */
+  CC2564_TEST_ALL,       /**< The three above */
   CC2564_TEST_RECONNECT, /**< A new link before 10 minutes, same controller start */
   CC2564_TEST_RESTART,   /**< A controller restart before 10 minutes */
   CC2564_TEST_NUM,
 };
 
 extern volatile uint8_t g_cc2564_test;
+
+static inline bool cc2564_test_has(enum cc2564_test test) {
+  return g_cc2564_test == test || g_cc2564_test == CC2564_TEST_ALL;
+}
 #endif
 
 /** @brief How far the last boot got, for diagnostics. */

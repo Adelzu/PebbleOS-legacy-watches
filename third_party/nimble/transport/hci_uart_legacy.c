@@ -581,6 +581,12 @@ void pbl_bt_hci_uart_set_local_rpa(const uint8_t *addr) {
 
 static void prv_note_evt(struct ble_hci_ev *ev) {
   s_num_evts++;
+#ifdef CONFIG_BT_CC2564_LINK_TEST
+  if (ev->opcode == BLE_HCI_EVCODE_LE_META && ev->length >= 2U &&
+      ev->data[0] == BLE_HCI_LE_SUBEV_RD_REM_USED_FEAT) {
+    PBL_LOG_ERR("Features of the phone: status %02x", ev->data[1]);
+  }
+#endif
 #ifdef CONFIG_BT_CONTROLLER_CC2564
   // First, so the local RPA lands in the enhanced event it may make.
   prv_conn_complete_resolve_peer(ev);
@@ -738,7 +744,16 @@ static void prv_tx_irq_handler(UARTDevice *dev);
 static uint8_t s_rx_dma_buf[1024];
 #endif
 
+#ifdef CONFIG_BT_CC2564_LINK_TEST
+//! Nothing was sent since the init script: the controller is as after a reset.
+static volatile bool s_cc2564_fresh;
+static uint64_t s_link_since;
+#endif
+
 static void prv_uart_start(void) {
+#ifdef CONFIG_BT_CC2564_LINK_TEST
+  s_cc2564_fresh = true;
+#endif
   // A controller driver that boots the controller has set the UART up already.
 #if !defined(CONFIG_BT_CONTROLLER_DA1468X) && !defined(CONFIG_BT_CONTROLLER_CC2564)
   if (BT_HCI_USART_TX != BT_HCI_USART) {
@@ -1727,7 +1742,9 @@ static int prv_watch_conn_cb(uint16_t conn_handle, void *arg) {
 }
 
 static struct ble_gap_event_listener s_watch_listener;
+#ifndef CONFIG_BT_CC2564_LINK_TEST
 static uint64_t s_link_since;
+#endif
 //! When the phone was asked something it has not answered yet, or 0.
 static uint64_t s_probe_at;
 
@@ -1747,6 +1764,11 @@ static uint32_t prv_secs_since(uint64_t ticks) {
 
 //! When the controller whose setup failed was started: count it once.
 static uint64_t s_test_done_at = UINT64_MAX;
+#define OP_WRITE_LE_HOST_SUPPORT 0x0c6dU
+
+extern int ble_hs_hci_cmd_tx(uint16_t opcode, const void *cmd, uint8_t cmd_len, void *rsp,
+                             uint8_t rsp_len);
+
 //! We are ending the link on purpose.
 static bool s_test_ending;
 static uint32_t s_map_changes;
@@ -1834,6 +1856,7 @@ static int prv_watch_gap_event(struct ble_gap_event *event, void *arg) {
     s_last_acl_ticks = s_link_since;
     s_probe_at = 0U;
 #ifdef CONFIG_BT_CC2564_LINK_TEST
+    PBL_LOG_ERR("Link up, setup %u", g_cc2564_test);
     pbl_delayed_work_reschedule(&pbl_sys_workq, &s_watch_work, PBL_NO_WAIT);
 #endif
   } else if (event->type == BLE_GAP_EVENT_DISCONNECT) {
@@ -2005,6 +2028,13 @@ static void prv_watch_work_fn(struct pbl_work *work) {
 #endif
   if (s_controller_state == ControllerStateReady && ble_hs_synced()) {
 #ifdef CONFIG_BT_CC2564_LINK_TEST
+    static uint64_t s_le_host_set_for = UINT64_MAX;
+    if (cc2564_test_has(CC2564_TEST_STOCK_START) && s_le_host_set_for != s_cc2564_restarted_at) {
+      s_le_host_set_for = s_cc2564_restarted_at;
+      static const uint8_t le_host[] = {1, 0};
+      const int rc = ble_hs_hci_cmd_tx(OP_WRITE_LE_HOST_SUPPORT, le_host, sizeof(le_host), nullptr, 0U);
+      PBL_LOG_ERR("CC2564 test %u: LE host %d", g_cc2564_test, rc);
+    }
     if (conn_handle != BLE_HS_CONN_HANDLE_NONE && prv_test_on_link(conn_handle)) {
       prv_request_restart();
     }
@@ -2171,6 +2201,37 @@ void pbl_bt_hci_uart_copy_status(char *buf, size_t len) {
            (unsigned)s_last_reply_status, (unsigned)s_last_fail_cmd, (unsigned)s_last_fail_status);
 }
 
+#ifdef CONFIG_BT_CC2564_LINK_TEST
+//! Commands the stock firmware does not send: answer them here.
+static bool prv_test_answer_here(struct ble_hci_cmd *cmd, bool fresh) {
+  static const uint8_t all_events[] = {0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x3f};
+
+  if (s_last_cmd == BLE_HCI_OP(BLE_HCI_OGF_LE, BLE_HCI_OCF_LE_RD_REM_FEAT)) {
+    return cc2564_test_has(CC2564_TEST_NO_FEATURES);
+  }
+  if (!cc2564_test_has(CC2564_TEST_STOCK_START)) {
+    return false;
+  }
+  switch (s_last_cmd) {
+    case HCI_OP_RESET:
+      if (fresh) {
+        s_rnd_in_use_valid = false;
+      }
+      return fresh;
+    case BLE_HCI_OP(BLE_HCI_OGF_CTLR_BASEBAND, BLE_HCI_OCF_CB_SET_EVENT_MASK):
+      if (cmd->length == sizeof(all_events)) {
+        memcpy(cmd->data, all_events, sizeof(all_events));
+      }
+      return false;
+    case BLE_HCI_OP(BLE_HCI_OGF_LE, BLE_HCI_OCF_LE_SET_EVENT_MASK):
+    case BLE_HCI_OP(BLE_HCI_OGF_LE, BLE_HCI_OCF_LE_WR_SUGG_DEF_DATA_LEN):
+      return true;
+    default:
+      return false;
+  }
+}
+#endif
+
 int ble_transport_to_ll_cmd_impl(void *buf) {
   struct ble_hci_cmd *cmd = buf;
   uint8_t type = HCI_H4_CMD;
@@ -2196,6 +2257,14 @@ int ble_transport_to_ll_cmd_impl(void *buf) {
     ble_transport_free(buf);
     return 0;
   }
+#ifdef CONFIG_BT_CC2564_LINK_TEST
+  const bool fresh = s_cc2564_fresh;
+  s_cc2564_fresh = false;
+  if (prv_test_answer_here(cmd, fresh) && prv_queue_fake_reply(s_last_cmd)) {
+    ble_transport_free(buf);
+    return 0;
+  }
+#endif
 #endif
 
 #ifdef CONFIG_BT_CC2564_SLEEP
