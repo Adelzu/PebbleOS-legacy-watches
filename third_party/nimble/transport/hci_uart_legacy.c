@@ -1772,8 +1772,12 @@ static uint64_t s_map_changed_at;
 
 #define TEST_FILE      "/bt_linktest"
 #define TEST_FILE_SIZE 1024U
-#define TEST_VERSION   1U
-#define TEST_STEPS     7U
+#define TEST_VERSION   2U
+#define TEST_STEPS     2U
+//! No link died sooner. A dead controller is restarted after a minute, so a
+//! phone that comes back later than this had left.
+#define TEST_DIES_S    480U
+#define TEST_BACK_S    180U
 #define TEST_LOST_MAX  5U
 #define TEST_NO_LINKS  3U
 #define TEST_REPEAT_S  900U
@@ -1783,17 +1787,13 @@ static const struct {
   const char *name;
   uint8_t setup;
 } s_test_steps[TEST_STEPS] = {
-  {"latency 0", CC2564_TEST_LATENCY_0},
-  {"one clock cmd", CC2564_TEST_CLOCK},
-  {"stock sleep", CC2564_TEST_SLEEP},
-  {"stock start", CC2564_TEST_START},
-  {"all four",
-   CC2564_TEST_LATENCY_0 | CC2564_TEST_CLOCK | CC2564_TEST_SLEEP | CC2564_TEST_START},
-  {"ask phone", CC2564_TEST_PHONE},
-  {"ask chip", CC2564_TEST_CHIP},
+  // A phone checks an encrypted link it got nothing on for 30 s (LE Ping,
+  // Bluetooth 4.1). Something sent in time keeps it from doing so.
+  {"send 20 s", CC2564_TEST_SEND_20},
+  {"send 45 s", CC2564_TEST_SEND_45},
 };
 //! Steps by what they should cost the battery, least first.
-static const uint8_t s_test_order[TEST_STEPS] = {1U, 3U, 2U, 0U, 4U, 6U, 5U};
+static const uint8_t s_test_order[TEST_STEPS] = {1U, 0U};
 
 enum {
   TestNotRun,
@@ -1815,7 +1815,7 @@ static struct {
     uint8_t lost;
     uint16_t secs;
   } result[TEST_STEPS];
-} s_test = {.version = TEST_VERSION, .setup = CC2564_TEST_LATENCY_0};
+} s_test = {.version = TEST_VERSION, .setup = CC2564_TEST_SEND_20};
 static bool s_test_save;
 static bool s_test_restart;
 //! Waiting for the phone as without the test.
@@ -1824,6 +1824,8 @@ static bool s_test_parked;
 static bool s_test_unparked;
 //! A link ended, with the controller started at this time.
 static volatile uint64_t s_test_lost_at = UINT64_MAX;
+static volatile uint32_t s_test_lost_age;
+static volatile uint64_t s_test_lost_time;
 
 static void prv_test_use(uint8_t setup) {
   s_test.setup = setup;
@@ -1871,7 +1873,7 @@ static void prv_test_log(void) {
                                       "links lost", "no link", "held, died later"};
 
   for (size_t i = 0U; i < TEST_STEPS; i++) {
-    PBL_LOG_ERR("Result %u/7 %s: %s, %u s, %u lost", (unsigned)i + 1U, s_test_steps[i].name,
+    PBL_LOG_ERR("Result %u %s: %s, %u s, %u lost", (unsigned)i + 1U, s_test_steps[i].name,
                 s_how[s_test.result[i].how], s_test.result[i].secs, s_test.result[i].lost);
   }
   PBL_LOG_ERR("Link test: %s %u, setup %02x", (s_test.step < TEST_STEPS) ? "running" : "done",
@@ -1903,14 +1905,12 @@ static void prv_test_finish(uint8_t how, uint32_t secs) {
   prv_test_log();
 }
 
-static void prv_test_failed(void) {
-  const uint32_t age = prv_secs_since(s_link_since);
-
+static void prv_test_failed(uint8_t how, uint32_t age) {
   PBL_LOG_ERR("Link test: %02x failed after %lu s, %lu map changes, last %lu s ago", g_cc2564_test,
               (unsigned long)age, (unsigned long)s_map_changes,
               (unsigned long)prv_secs_since(s_map_changed_at));
   if (s_test.step < TEST_STEPS) {
-    prv_test_finish(TestDead, age);
+    prv_test_finish(how, age);
     return;
   }
   for (size_t i = 0U; i < TEST_STEPS; i++) {
@@ -1959,6 +1959,23 @@ static void prv_test_check_no_link(bool linked) {
   s_test_restart = true;
 }
 
+//! Nothing answers a write command, and a service declaration takes none.
+static void prv_test_send(uint16_t conn_handle) {
+  static const uint8_t zero;
+  const uint32_t quiet = prv_secs_since(PBL_MAX(s_last_acl_tx_ticks, s_link_since));
+
+  // Looked at every TEST_PERIOD_S
+  if ((cc2564_test_has(CC2564_TEST_SEND_20) && quiet >= 20U - TEST_PERIOD_S) ||
+      (cc2564_test_has(CC2564_TEST_SEND_45) && quiet >= 45U - TEST_PERIOD_S)) {
+    static int s_last_rc;
+    const int rc = ble_gattc_write_no_rsp_flat(conn_handle, 1U, &zero, sizeof(zero));
+    if (rc != s_last_rc) {
+      PBL_LOG_ERR("Link test: send %d", rc);
+    }
+    s_last_rc = rc;
+  }
+}
+
 //! On a link. @return whether to restart the controller.
 static bool prv_test_on_link(uint16_t conn_handle) {
   static uint64_t s_link;
@@ -1980,16 +1997,27 @@ static bool prv_test_on_link(uint16_t conn_handle) {
     // A phone that was only out of reach needs no controller restart.
     const bool lost = s_test_lost_at != UINT64_MAX && s_test_lost_at != s_cc2564_restarted_at;
     s_test_lost_at = UINT64_MAX;
-    if (lost && s_test.step < TEST_STEPS) {
-      s_test.result[s_test.step].lost++;
-      const uint8_t step = s_test.step;
-      prv_test_strike(TestLost);
-      if (s_test.step != step) {
-        return true;
+    if (lost) {
+      const uint32_t away = (uint32_t)((s_link_since - s_test_lost_time) / PBL_TICK_HZ);
+      PBL_LOG_ERR("Link test: %02x lost after %lu s, back after %lu s", g_cc2564_test,
+                  (unsigned long)s_test_lost_age, (unsigned long)away);
+      if (s_test_lost_age >= TEST_DIES_S && away <= TEST_BACK_S) {
+        prv_test_failed(TestLost, s_test_lost_age);
+        return s_test_restart;
+      }
+      if (s_test.step < TEST_STEPS) {
+        const uint8_t step = s_test.step;
+        s_test.result[step].lost++;
+        prv_test_strike(TestLost);
+        if (s_test.step != step) {
+          return true;
+        }
       }
     }
   }
   const uint32_t age = prv_secs_since(s_link_since);
+
+  prv_test_send(conn_handle);
 
   // The phone changes the channel map with link layer requests.
   if (cc2564_test_has(CC2564_TEST_CHIP) && ble_hs_hci_read_chan_map(conn_handle, map) == 0 &&
@@ -2042,6 +2070,8 @@ static int prv_watch_gap_event(struct ble_gap_event *event, void *arg) {
     if (event->disconnect.reason >= BLE_HS_ERR_HCI_BASE &&
         event->disconnect.reason != BLE_HS_HCI_ERR(BLE_ERR_REM_USER_CONN_TERM) &&
         prv_secs_since(s_link_since) >= 60U) {
+      s_test_lost_age = prv_secs_since(s_link_since);
+      s_test_lost_time = pbl_uptime_ticks();
       s_test_lost_at = s_cc2564_restarted_at;
     }
 #endif
@@ -2223,7 +2253,7 @@ static void prv_watch_work_fn(struct pbl_work *work) {
     }
     if (prv_probe_check(conn_handle)) {
 #ifdef CONFIG_BT_CC2564_LINK_TEST
-      prv_test_failed();
+      prv_test_failed(TestDead, prv_secs_since(s_link_since));
       if (s_test_save) {
         prv_test_store();
       }

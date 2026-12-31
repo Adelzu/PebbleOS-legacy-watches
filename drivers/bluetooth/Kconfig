@@ -80,9 +80,9 @@ config BT_CC2564_LINK_TEST
     bool "Find out what kills links on the CC2564A after 10 minutes"
     depends on BT_CC2564_SLEEP
     help
-      For test builds. Data dies on a quiet link within 15 minutes. Changes
-      one thing after the other, without extra traffic, and keeps the one
-      that holds.
+      For test builds. Data dies on a quiet link within 15 minutes, but not
+      with a question to the phone every 10 s. Compares sending something
+      every 20 s and every 45 s, and keeps what holds.
 
 config BT_CC2564_SLEEP_NO_STOP
     bool "Keep the host out of STOP while the controller sleeps"

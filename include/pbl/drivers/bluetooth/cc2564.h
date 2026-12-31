@@ -73,6 +73,8 @@ enum cc2564_test {
   CC2564_TEST_START = 1 << 3,     /**< The stock firmware's other commands on starting */
   CC2564_TEST_PHONE = 1 << 4,     /**< Ask the phone every 10 s */
   CC2564_TEST_CHIP = 1 << 5,      /**< Read the channel map every 5 s */
+  CC2564_TEST_SEND_20 = 1 << 6,   /**< Send the phone something every 20 s */
+  CC2564_TEST_SEND_45 = 1 << 7,   /**< The same every 45 s */
 };
 /** The switches in use. */
 extern volatile uint8_t g_cc2564_test;
