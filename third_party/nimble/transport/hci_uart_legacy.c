@@ -403,8 +403,17 @@ static uint16_t s_fake_replies[FAKE_REPLIES_MAX];
 static volatile uint32_t s_fake_head;
 static volatile uint32_t s_fake_tail;
 
-static bool prv_is_ll_privacy_cmd(uint16_t opcode) {
+//! Commands the controller lacks, or that harm it.
+static bool prv_is_cmd_answered_here(uint16_t opcode) {
   switch (opcode) {
+#ifdef CONFIG_BT_CC2564A
+    // NimBLE asks for the peer's features on every connection, which a
+    // peripheral may do only since Bluetooth 4.1. After it, data from the phone
+    // stopped arriving some 10 minutes into each link, until the controller was
+    // restarted. Not knowing the features, NimBLE asks for connection
+    // parameters over L2CAP, as Bluetooth 4.0 has it.
+    case BLE_HCI_OP(BLE_HCI_OGF_LE, BLE_HCI_OCF_LE_RD_REM_FEAT):
+#endif
     case BLE_HCI_OP(BLE_HCI_OGF_LE, BLE_HCI_OCF_LE_ADD_RESOLV_LIST):
     case BLE_HCI_OP(BLE_HCI_OGF_LE, BLE_HCI_OCF_LE_RMV_RESOLV_LIST):
     case BLE_HCI_OP(BLE_HCI_OGF_LE, BLE_HCI_OCF_LE_CLR_RESOLV_LIST):
@@ -1735,7 +1744,7 @@ int ble_transport_to_ll_cmd_impl(void *buf) {
 #endif
 
 #ifdef CONFIG_BT_CONTROLLER_CC2564
-  if (prv_is_ll_privacy_cmd(s_last_cmd) && prv_queue_fake_reply(s_last_cmd)) {
+  if (prv_is_cmd_answered_here(s_last_cmd) && prv_queue_fake_reply(s_last_cmd)) {
     ble_transport_free(buf);
     return 0;
   }
