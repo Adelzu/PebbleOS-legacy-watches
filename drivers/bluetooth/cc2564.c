@@ -59,8 +59,8 @@ PBL_LOG_MODULE_DECLARE(bt, CONFIG_BT_LOG_LEVEL);
 #define OP_VS_SLEEP_MODE      0xfd0cU
 
 #ifdef CONFIG_BT_CC2564_LINK_TEST
-#define OP_HCI_RESET        0x0c03U
-#define OP_VS_SYSTEM_STATUS 0xfe1fU
+#define OP_VS_LE_CORE_SLEEP  0xfda8U // 1 off, 0 on
+#define OP_VS_RF_CALIBRATION 0xfd80U // period in 10 s, procedures (4), 1 to force
 
 volatile uint8_t g_cc2564_test;
 #endif
@@ -281,19 +281,6 @@ static uint32_t prv_le32(const uint8_t *p) {
   return p[0] | (p[1] << 8) | (p[2] << 16) | ((uint32_t)p[3] << 24);
 }
 
-#ifdef CONFIG_BT_CC2564_LINK_TEST
-static void prv_log_system_status(void) {
-  static const uint8_t cmd[] = {
-    H4_CMD, OP_VS_SYSTEM_STATUS & 0xffU, OP_VS_SYSTEM_STATUS >> 8, 0
-  };
-  // status, version (2), revision, mode, FREF in kHz (2), slow clock (1 external), ...
-  uint8_t ret[10] = {0};
-  const int status = prv_command(cmd, sizeof(cmd), ret, sizeof(ret));
-  PBL_LOG_ERR("CC2564 test %u: status %d, %u.%u rev %u slow clock %u", g_cc2564_test, status,
-              ret[1], ret[2], ret[3], ret[7]);
-}
-#endif
-
 //! Replay the init script. @return false on the first failed command.
 static bool prv_run_bts(void) {
   const size_t size = prv_bts_size();
@@ -351,22 +338,25 @@ static bool prv_run_bts(void) {
 #endif
 
 #ifdef CONFIG_BT_CC2564_LINK_TEST
-    if (opcode == OP_VS_SLEEP_MODE && len >= 6U) {
-      prv_log_system_status();
-      if (cc2564_test_has(CC2564_TEST_EARLY_RESET)) {
-        static const uint8_t reset[] = {H4_CMD, OP_HCI_RESET & 0xffU, OP_HCI_RESET >> 8, 0};
-        const int reset_status = prv_command(reset, sizeof(reset), nullptr, 0U);
-        if (reset_status != 0) {
-          PBL_LOG_ERR("CC2564 reset: %d", reset_status);
-        }
-      }
-      if (cc2564_test_has(CC2564_TEST_NO_SLEEP)) {
-        pkt[5] = 0U;
-      }
+    bool changed = false;
+    if (opcode == OP_VS_LE_CORE_SLEEP && g_cc2564_test == CC2564_TEST_LE_AWAKE && len >= 5U &&
+        pkt[4] == 0U) {
+      pkt[4] = 1U;
+      changed = true;
+    } else if (opcode == OP_VS_RF_CALIBRATION && g_cc2564_test == CC2564_TEST_CALIBRATE &&
+               len >= 10U && pkt[4] != 0U) {
+      pkt[4] = 6U;
+      pkt[9] = 1U;
+      changed = true;
     }
 #endif
 
     const int status = prv_command(pkt, len, nullptr, 0U);
+#ifdef CONFIG_BT_CC2564_LINK_TEST
+    if (changed) {
+      PBL_LOG_ERR("CC2564 test %u: %04x status %d", g_cc2564_test, opcode, status);
+    }
+#endif
     if (status != 0) {
       snprintf(s_status, sizeof(s_status), "Init %u %04x:%d", commands, opcode, status);
       return false;

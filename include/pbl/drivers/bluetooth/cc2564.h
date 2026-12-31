@@ -66,19 +66,15 @@ bool cc2564_cts_clear(void);
 #ifdef CONFIG_BT_CC2564_LINK_TEST
 /** What the next cc2564_boot() and its links run with. */
 enum cc2564_test {
-  CC2564_TEST_EARLY_RESET, /**< HCI Reset before deep sleep is on, not after (SWRA288) */
-  CC2564_TEST_SLOW_LINK, /**< Stock connection interval and latency */
-  CC2564_TEST_NO_SLEEP,  /**< No deep sleep */
-  CC2564_TEST_ALL,       /**< The three above */
-  CC2564_TEST_NONE,      /**< As always */
+  CC2564_TEST_LE_AWAKE,   /**< The LE core never sleeps */
+  CC2564_TEST_PAGE_SCAN,  /**< Classic page scan on, as the stock firmware had */
+  CC2564_TEST_CALIBRATE,  /**< Radio calibration every minute */
+  CC2564_TEST_UPDATE,     /**< New connection parameters every 4 minutes */
+  CC2564_TEST_RENEW,      /**< Restart before 10 minutes */
   CC2564_TEST_NUM,
 };
 
 extern volatile uint8_t g_cc2564_test;
-
-static inline bool cc2564_test_has(enum cc2564_test test) {
-  return g_cc2564_test == test || g_cc2564_test == CC2564_TEST_ALL;
-}
 #endif
 
 /** @brief How far the last boot got, for diagnostics. */
