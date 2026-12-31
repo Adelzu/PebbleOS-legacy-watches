@@ -138,7 +138,7 @@ static void prv_reset_cb(int reason) {
     PBL_LOG_WRN("First reset: %s, HCI %s", pbl_bt_hci_uart_reset_snapshot(), status);
   }
 #endif
-#ifdef CONFIG_BT_CONTROLLER_DA1468X
+#if defined(CONFIG_BT_CONTROLLER_DA1468X) || defined(CONFIG_BT_CC2564_SLEEP)
   /* The controller stopped answering HCI: restart it. */
   if (reason == BLE_HS_ETIMEOUT_HCI) {
     pbl_bt_hci_uart_controller_unresponsive();
