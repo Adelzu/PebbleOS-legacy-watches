@@ -1880,6 +1880,54 @@ static void prv_test_log(void) {
               s_test.step + 1U, s_test.setup);
 }
 
+//! What the controller says it is and can do. It answers the phone's feature
+//! request by itself: bit 4 of the LE features is LE Ping.
+static struct {
+  bool read;
+  int rc[5];
+  struct ble_hci_ip_rd_local_ver_rp version;
+  struct ble_hci_ip_rd_loc_supp_feat_rp lmp;
+  struct ble_hci_le_rd_loc_supp_feat_rp le;
+  struct ble_hci_le_rd_supp_states_rp states;
+  struct ble_hci_ip_rd_loc_supp_cmd_rp commands;
+} s_chip;
+
+static void prv_chip_read(void) {
+#define CHIP_READ(i, ogf, ocf, field) \
+  s_chip.rc[i] = ble_hs_hci_cmd_tx(BLE_HCI_OP(ogf, ocf), nullptr, 0U, &s_chip.field, sizeof(s_chip.field))
+  CHIP_READ(0, BLE_HCI_OGF_INFO_PARAMS, BLE_HCI_OCF_IP_RD_LOCAL_VER, version);
+  CHIP_READ(1, BLE_HCI_OGF_INFO_PARAMS, BLE_HCI_OCF_IP_RD_LOC_SUPP_FEAT, lmp);
+  CHIP_READ(2, BLE_HCI_OGF_LE, BLE_HCI_OCF_LE_RD_LOC_SUPP_FEAT, le);
+  CHIP_READ(3, BLE_HCI_OGF_LE, BLE_HCI_OCF_LE_RD_SUPP_STATES, states);
+  CHIP_READ(4, BLE_HCI_OGF_INFO_PARAMS, BLE_HCI_OCF_IP_RD_LOC_SUPP_CMD, commands);
+#undef CHIP_READ
+  s_chip.read = true;
+}
+
+static void prv_chip_log(void) {
+  uint32_t c[16];
+
+  if (!s_chip.read) {
+    return;
+  }
+  memcpy(c, s_chip.commands.commands, sizeof(c));
+  PBL_LOG_ERR("Chip read: %d %d %d %d %d", s_chip.rc[0], s_chip.rc[1], s_chip.rc[2], s_chip.rc[3],
+              s_chip.rc[4]);
+  PBL_LOG_ERR("Chip: HCI %u rev %04x, LMP %u sub %04x, maker %u", s_chip.version.hci_ver,
+              le16toh(s_chip.version.hci_rev), s_chip.version.lmp_ver,
+              le16toh(s_chip.version.lmp_subver), le16toh(s_chip.version.manufacturer));
+  PBL_LOG_ERR("Chip LE features %08lx %08lx, LE Ping %u", (unsigned long)(s_chip.le.features >> 32),
+              (unsigned long)s_chip.le.features, (unsigned)((s_chip.le.features >> 4) & 1U));
+  PBL_LOG_ERR("Chip LMP features %08lx %08lx, LE states %08lx %08lx",
+              (unsigned long)(s_chip.lmp.features >> 32), (unsigned long)s_chip.lmp.features,
+              (unsigned long)(s_chip.states.states >> 32), (unsigned long)s_chip.states.states);
+  for (size_t i = 0U; i < 16U; i += 4U) {
+    PBL_LOG_ERR("Chip commands from byte %u: %08lx %08lx %08lx %08lx", (unsigned)i * 4U,
+                (unsigned long)c[i], (unsigned long)c[i + 1U], (unsigned long)c[i + 2U],
+                (unsigned long)c[i + 3U]);
+  }
+}
+
 //! Stay with the cheapest that held, or with what lite.6 did.
 static void prv_test_choose(void) {
   uint8_t setup = TEST_AS_LITE_6;
@@ -2222,6 +2270,7 @@ static void prv_watch_work_fn(struct pbl_work *work) {
   if (s_logged_at == 0U || prv_secs_since(s_logged_at) >= TEST_REPEAT_S) {
     s_logged_at = pbl_uptime_ticks();
     prv_test_log();
+    prv_chip_log();
   }
   if (s_test_save) {
     prv_test_store();
@@ -2235,6 +2284,10 @@ static void prv_watch_work_fn(struct pbl_work *work) {
 #endif
   if (s_controller_state == ControllerStateReady && ble_hs_synced()) {
 #ifdef CONFIG_BT_CC2564_LINK_TEST
+    if (!s_chip.read) {
+      prv_chip_read();
+      prv_chip_log();
+    }
     static uint64_t s_le_host_set_for = UINT64_MAX;
     if (cc2564_test_has(CC2564_TEST_START) && s_le_host_set_for != s_cc2564_restarted_at) {
       s_le_host_set_for = s_cc2564_restarted_at;
