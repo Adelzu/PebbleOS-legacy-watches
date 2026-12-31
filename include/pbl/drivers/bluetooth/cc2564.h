@@ -64,19 +64,26 @@ void cc2564_cts_wake_disable(void);
 bool cc2564_cts_clear(void);
 
 #ifdef CONFIG_BT_CC2564_LINK_TEST
-/** What links run with. lite.6 kept one for 2 h 42 min with a question to the
- * phone every 10 s, the channel map read every 5 s, and no features request. */
+/** What links run with, none with the features request. The first ones change
+ * one thing each and leave a quiet link alone; one that holds is kept. The
+ * last ones only tell which traffic kept the link of lite.6 alive. */
 enum cc2564_test {
-  CC2564_TEST_FEATURES, /**< As lite.6, but with the features request */
-  CC2564_TEST_PHONE,    /**< Only the question to the phone */
-  CC2564_TEST_CHIP,     /**< Only the channel map read */
-  CC2564_TEST_PHONE_20, /**< Only the question to the phone, every 20 s */
-  CC2564_TEST_QUIET,    /**< Neither: known to fail, to check the place and time */
-  CC2564_TEST_GOOD,     /**< As lite.6: stay here */
+  CC2564_TEST_LATENCY_0, /**< Slow interval, but no peripheral latency */
+  CC2564_TEST_CLOCK,     /**< Without the script's second fast clock command */
+  CC2564_TEST_SLEEP,     /**< The stock firmware's sleep timing */
+  CC2564_TEST_START,     /**< The stock firmware's other commands on starting */
+  CC2564_TEST_ALL,       /**< The four above */
+  CC2564_TEST_PHONE,     /**< Ask the phone every 10 s */
+  CC2564_TEST_CHIP,      /**< Read the channel map every 5 s */
+  CC2564_TEST_GOOD,      /**< Both, as lite.6: stay here */
   CC2564_TEST_NUM,
 };
 
 extern volatile uint8_t g_cc2564_test;
+
+static inline bool cc2564_test_has(enum cc2564_test test) {
+  return g_cc2564_test == test || g_cc2564_test == CC2564_TEST_ALL;
+}
 #endif
 
 /** @brief How far the last boot got, for diagnostics. */

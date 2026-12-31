@@ -4,6 +4,9 @@
 #include "responsiveness.h"
 
 #include <pbl/bluetooth/responsiveness.h>
+#ifdef CONFIG_BT_CC2564_LINK_TEST
+#include <pbl/drivers/bluetooth/cc2564.h>
+#endif
 #include <pbl/kernel/mutex.h>
 #include <pbl/kernel/time.h>
 #include <pbl/kernel/work.h>
@@ -61,6 +64,23 @@ static const struct params s_params[PBL_BT_RESPONSE_TIME_NUM] = {
   },
 };
 
+static const struct params *prv_params(enum pbl_bt_response_time_state state) {
+#ifdef CONFIG_BT_CC2564_LINK_TEST
+  /* 168.75 to 201.25 ms, and the watch listens every time. */
+  static const struct params s_no_latency = {
+    .itvl_min = 135,
+    .itvl_max = 161,
+    .latency = 0,
+    .supervision_timeout = 600,
+  };
+
+  if (state == PBL_BT_RESPONSE_TIME_MAX && cc2564_test_has(CC2564_TEST_LATENCY_0)) {
+    return &s_no_latency;
+  }
+#endif
+  return &s_params[state];
+}
+
 struct conn {
   uint16_t handle;
   uint64_t connected_at;
@@ -97,7 +117,7 @@ static struct conn *prv_find(uint16_t handle) {
 }
 
 static bool prv_is_granted(const struct conn *conn) {
-  const struct params *params = &s_params[conn->state];
+  const struct params *params = prv_params(conn->state);
   struct ble_gap_conn_desc desc;
 
   if (ble_gap_conn_find(conn->handle, &desc) != 0) {
@@ -125,7 +145,7 @@ static void prv_handle_failure(struct conn *conn, int status, uint64_t now) {
 }
 
 static void prv_negotiate(struct conn *conn, uint64_t now) {
-  const struct params *params = &s_params[conn->state];
+  const struct params *params = prv_params(conn->state);
   const struct ble_gap_upd_params upd_params = {
     .itvl_min = params->itvl_min,
     .itvl_max = params->itvl_max,
