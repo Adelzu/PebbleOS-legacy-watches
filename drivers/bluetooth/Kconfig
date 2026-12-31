@@ -52,6 +52,13 @@ config BT_CC2564_BTS_RESOURCE
       building TIInit_6.7.16.bts into the firmware. For boards with little
       internal flash and another script (the CC2564A's is 24 KB).
 
+config BT_CC2564A
+    bool "CC2564A"
+    depends on BT_CONTROLLER_CC2564
+    help
+      The controller is the first CC2564 (ROM 6.15), a Bluetooth 4.0 one,
+      which must not be asked for the peer's features.
+
 config BT_CC2564_HCI_BAUD
     int "HCI baud rate"
     depends on BT_CONTROLLER_CC2564
