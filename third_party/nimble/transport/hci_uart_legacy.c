@@ -35,6 +35,7 @@
 #include <pbl/soc/stm32/sleep.h>
 
 #include <host/ble_gap.h>
+#include <host/ble_gatt.h>
 #include <host/ble_hs.h>
 #include <host/ble_store.h>
 #ifdef CONFIG_BT_PRF_STORE_IMPORT_STOCK_V2
@@ -1673,8 +1674,11 @@ static void prv_write_mbuf(uint8_t type, struct os_mbuf *om) {
 
 #ifdef CONFIG_BT_CC2564_SLEEP
 // Safety net for a controller whose links died: with no link for long after
-// there was one, or a host that cannot sync, restart it.
+// there was one, or a host that cannot sync, restart it. Data can also die on
+// a link that stays up, which neither side notices, so now and then ask the
+// phone something: without an answer the host ends the link after 30 s.
 #define WATCH_PERIOD_S   30U
+#define WATCH_ASK_S      300U
 #define WATCH_DOWN_MIN_S 60U
 #define WATCH_DOWN_MAX_S 1800U
 //! A command sent while the controller restarted was dropped, so its timeout
@@ -1699,15 +1703,41 @@ static int prv_watch_conn_cb(uint16_t conn_handle, void *arg) {
   return 0;
 }
 
+//! A phone that never answered is not asked again, or it would lose its link.
+static bool s_phone_answers = true;
+
+static int prv_watch_answer_cb(uint16_t conn_handle, const struct ble_gatt_error *error,
+                               struct ble_gatt_attr *attr, void *arg) {
+  static bool s_answered;
+
+  if (error->status == BLE_HS_ETIMEOUT) {
+    PBL_LOG_ERR("No answer from the phone: link dropped");
+    s_phone_answers = s_answered;
+  } else if (error->status == 0 || error->status >= BLE_HS_ERR_ATT_BASE) {
+    s_answered = true;
+  }
+  return 0;
+}
+
 static void prv_watch_work_fn(struct pbl_work *work) {
   static uint64_t s_down_since;
   static uint32_t s_down_limit_s = WATCH_DOWN_MIN_S;
   static bool s_was_connected;
+  static uint64_t s_asked_at;
   uint16_t conn_handle = BLE_HS_CONN_HANDLE_NONE;
 
   ble_gap_conn_foreach_handle(prv_watch_conn_cb, &conn_handle);
   const uint64_t now = pbl_uptime_ticks();
   const bool synced = ble_hs_synced();
+  if (conn_handle == BLE_HS_CONN_HANDLE_NONE) {
+    s_asked_at = now;
+  } else if (synced && s_phone_answers &&
+             (now - s_asked_at) >= (uint64_t)WATCH_ASK_S * PBL_TICK_HZ) {
+    s_asked_at = now;
+    // Any answer will do, also an error.
+    (void)ble_gattc_read(conn_handle, 1U, prv_watch_answer_cb, nullptr);
+  }
+
   if (!ble_hs_is_enabled() || (synced && conn_handle != BLE_HS_CONN_HANDLE_NONE)) {
     s_was_connected = ble_hs_is_enabled();
     s_down_since = 0U;
