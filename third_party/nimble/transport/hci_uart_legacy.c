@@ -1110,6 +1110,22 @@ static void prv_hcill_rx(uint8_t msg) {
   }
 }
 
+//! With s_tx_mutex held, awake or waking in @p from: go back to sleep. Arm the
+//! wake interrupt before raising RTS: arming drops a pending edge, and with
+//! RTS already high the controller would wait forever for an answer to it.
+static bool prv_hcill_sleep_again(int from) {
+  pbl_irq_lock();
+  const bool sleep = (int)s_hcill == from;
+  if (sleep) {
+    s_hcill = HcillAsleep;
+    cc2564_cts_wake_enable(prv_hcill_cts_wake_isr);
+    cc2564_hold_rts(true);
+    soc_stm32_stop_release();
+  }
+  pbl_irq_unlock();
+  return sleep;
+}
+
 //! In the HCI task: a CTS edge that no WAKE_UP_IND followed was not the
 //! controller waking us (e.g. its RTS settling as it went to sleep). Go back
 //! to sleep.
@@ -1119,18 +1135,8 @@ static void prv_hcill_check_false_wake(void) {
     return;
   }
   pbl_mutex_lock(&s_tx_mutex, PBL_FOREVER);
-  bool back_to_sleep = false;
-  pbl_irq_lock();
-  if (s_hcill == HcillCtrlWaking) {
-    cc2564_hold_rts(true);
-    s_hcill = HcillAsleep;
-    back_to_sleep = true;
-  }
-  pbl_irq_unlock();
-  if (back_to_sleep) {
+  if (prv_hcill_sleep_again(HcillCtrlWaking)) {
     s_hcill_false_wakes++;
-    cc2564_cts_wake_enable(prv_hcill_cts_wake_isr);
-    soc_stm32_stop_release();
   }
   pbl_mutex_unlock(&s_tx_mutex);
 }
@@ -1179,18 +1185,7 @@ static bool prv_hcill_lock_awake(void) {
   // and reset the host: it drops the links, so advertising starts again, and
   // its HCI Reset wakes the controller anew.
   pbl_mutex_lock(&s_tx_mutex, PBL_FOREVER);
-  bool back_to_sleep = false;
-  pbl_irq_lock();
-  if (s_hcill == HcillWaking) {
-    cc2564_hold_rts(true);
-    s_hcill = HcillAsleep;
-    back_to_sleep = true;
-  }
-  pbl_irq_unlock();
-  if (back_to_sleep) {
-    cc2564_cts_wake_enable(prv_hcill_cts_wake_isr);
-    soc_stm32_stop_release();
-  }
+  (void)prv_hcill_sleep_again(HcillWaking);
   pbl_mutex_unlock(&s_tx_mutex);
 
   static uint32_t s_wake_failures;
