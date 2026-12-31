@@ -1863,6 +1863,12 @@ static int prv_watch_gap_event(struct ble_gap_event *event, void *arg) {
 // restart the controller. A phone that never answers is not asked again, as
 // the host ends the link when a read times out (30 s).
 #define PROBE_LOG_S     10U
+#ifdef CONFIG_BT_CC2564_LINK_TEST
+// Closer, to tell whether data dies before or after a channel map change.
+#define PROBE_QUIET_S   10U
+#else
+#define PROBE_QUIET_S   WATCH_QUIET_S
+#endif
 #define PROBE_DEAD_S    20U
 #define PROBE_MAX_FAILS 2U
 #define COUNTERS_LOG_S  300U
@@ -1902,6 +1908,11 @@ static bool prv_probe_check(uint16_t conn_handle) {
   }
   if (s_last_acl_ticks > s_probe_at) {
     s_probe_at = 0U;
+#ifdef CONFIG_BT_CC2564_LINK_TEST
+    if (s_probe_logged) {
+      PBL_LOG_ERR("The phone answered after all");
+    }
+#endif
     s_probe_worked = true;
     s_probe_fails = 0U;
     return false;
@@ -2007,7 +2018,7 @@ static void prv_watch_work_fn(struct pbl_work *work) {
 #endif
       prv_request_restart();
     } else if (conn_handle != BLE_HS_CONN_HANDLE_NONE &&
-               (pbl_uptime_ticks() - s_last_acl_ticks) >= quiet_ticks) {
+               prv_secs_since(s_last_acl_ticks) >= PROBE_QUIET_S) {
       prv_probe_phone(conn_handle);
     }
   }
