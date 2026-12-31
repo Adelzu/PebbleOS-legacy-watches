@@ -30,7 +30,7 @@ def get_git_revision(suffix=""):
     timestamp, commit = _git("log", "-1", "--format=%ct%n%h", "HEAD").split("\n")
 
     try:
-        tag = _git("describe")
+        tag = _git("describe", "--tags")
         # Each port's branch has its own release tags, e.g. snowy/v4.43.0-legacy.1:
         # the port goes in front, and is left out of the version.
         tag = re.sub(r"^[\w-]+/", "", tag)
