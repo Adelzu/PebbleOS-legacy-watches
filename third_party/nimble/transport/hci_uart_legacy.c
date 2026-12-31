@@ -17,6 +17,7 @@
 #include <pbl/kernel/sem.h>
 #include <pbl/kernel/thread.h>
 #include <pbl/kernel/time.h>
+#include <pbl/kernel/work.h>
 #include <pbl/logging/logging.h>
 #include <pbl/task_wdt/task_wdt.h>
 #include <pbl/util/math.h>
@@ -33,6 +34,8 @@
 #include <pbl/drivers/rtc.h>
 #include <pbl/soc/stm32/sleep.h>
 
+#include <host/ble_gap.h>
+#include <host/ble_gatt.h>
 #include <host/ble_hs.h>
 #include <host/ble_store.h>
 #ifdef CONFIG_BT_PRF_STORE_IMPORT_STOCK_V2
@@ -634,9 +637,46 @@ static void prv_note_evt(struct ble_hci_ev *ev) {
   }
 }
 
+#ifdef CONFIG_BT_CONTROLLER_CC2564
+//! The host gives a command 2 s. It would take a reply that comes later for the
+//! next command's, that one's for the one after, and never sync again. Drop it,
+//! a little early so that none slips in as the host gives up.
+#define CMD_REPLY_MAX_MS 1900U
+
+static volatile uint64_t s_last_cmd_ticks;
+
+static bool prv_is_stale_reply(const struct ble_hci_ev *ev) {
+  uint16_t opcode;
+
+  if (ev->opcode == BLE_HCI_EVCODE_COMMAND_COMPLETE && ev->length >= 3U) {
+    opcode = ev->data[1] | (ev->data[2] << 8);
+  } else if (ev->opcode == BLE_HCI_EVCODE_COMMAND_STATUS && ev->length >= 4U) {
+    opcode = ev->data[2] | (ev->data[3] << 8);
+  } else {
+    return false;
+  }
+  if (opcode == BLE_HCI_OPCODE_NOP) {
+    return false;
+  }
+  const uint32_t age_ms =
+      (uint32_t)(((pbl_uptime_ticks() - s_last_cmd_ticks) * 1000U) / PBL_TICK_HZ);
+  if (opcode == s_last_cmd && age_ms < CMD_REPLY_MAX_MS) {
+    return false;
+  }
+  PBL_LOG_ERR("Late HCI reply %04x: last cmd %04x %lu ms ago", opcode, s_last_cmd,
+              (unsigned long)age_ms);
+  return true;
+}
+#endif
+
 static int prv_hci_frame_cb(uint8_t pkt_type, void *data) {
   switch (pkt_type) {
     case HCI_H4_EVT:
+#ifdef CONFIG_BT_CONTROLLER_CC2564
+      if (prv_is_stale_reply(data)) {
+        return -1; // freed by the caller
+      }
+#endif
       prv_note_evt(data);
       return ble_transport_to_hs_evt(data);
     case HCI_H4_ACL:
@@ -1073,6 +1113,22 @@ static void prv_hcill_rx(uint8_t msg) {
   }
 }
 
+//! With s_tx_mutex held, awake or waking in @p from: go back to sleep. Arm the
+//! wake interrupt before raising RTS: arming drops a pending edge, and with
+//! RTS already high the controller would wait forever for an answer to it.
+static bool prv_hcill_sleep_again(int from) {
+  pbl_irq_lock();
+  const bool sleep = (int)s_hcill == from;
+  if (sleep) {
+    s_hcill = HcillAsleep;
+    cc2564_cts_wake_enable(prv_hcill_cts_wake_isr);
+    cc2564_hold_rts(true);
+    soc_stm32_stop_release();
+  }
+  pbl_irq_unlock();
+  return sleep;
+}
+
 //! In the HCI task: a CTS edge that no WAKE_UP_IND followed was not the
 //! controller waking us (e.g. its RTS settling as it went to sleep). Go back
 //! to sleep.
@@ -1082,18 +1138,8 @@ static void prv_hcill_check_false_wake(void) {
     return;
   }
   pbl_mutex_lock(&s_tx_mutex, PBL_FOREVER);
-  bool back_to_sleep = false;
-  pbl_irq_lock();
-  if (s_hcill == HcillCtrlWaking) {
-    cc2564_hold_rts(true);
-    s_hcill = HcillAsleep;
-    back_to_sleep = true;
-  }
-  pbl_irq_unlock();
-  if (back_to_sleep) {
+  if (prv_hcill_sleep_again(HcillCtrlWaking)) {
     s_hcill_false_wakes++;
-    cc2564_cts_wake_enable(prv_hcill_cts_wake_isr);
-    soc_stm32_stop_release();
   }
   pbl_mutex_unlock(&s_tx_mutex);
 }
@@ -1142,18 +1188,7 @@ static bool prv_hcill_lock_awake(void) {
   // and reset the host: it drops the links, so advertising starts again, and
   // its HCI Reset wakes the controller anew.
   pbl_mutex_lock(&s_tx_mutex, PBL_FOREVER);
-  bool back_to_sleep = false;
-  pbl_irq_lock();
-  if (s_hcill == HcillWaking) {
-    cc2564_hold_rts(true);
-    s_hcill = HcillAsleep;
-    back_to_sleep = true;
-  }
-  pbl_irq_unlock();
-  if (back_to_sleep) {
-    cc2564_cts_wake_enable(prv_hcill_cts_wake_isr);
-    soc_stm32_stop_release();
-  }
+  (void)prv_hcill_sleep_again(HcillWaking);
   pbl_mutex_unlock(&s_tx_mutex);
 
   static uint32_t s_wake_failures;
@@ -1170,6 +1205,7 @@ static bool prv_hcill_lock_awake(void) {
 static volatile uint64_t s_last_rx_ticks;
 static volatile bool s_cc2564_restart_requested;
 static uint32_t s_cc2564_restarts;
+static volatile uint64_t s_cc2564_restarted_at;
 
 #ifdef CONFIG_BT_CC2564_SLEEP
 //! An awake controller holding CTS off this long, with nothing received, has
@@ -1230,9 +1266,14 @@ static void prv_cc2564_restart(void) {
   pbl_mutex_unlock(&s_tx_mutex);
 
   if (!cc2564_boot()) {
+#ifdef CONFIG_BT_CC2564_SLEEP
+    // It holds no STOP block now, for a later restart to hand over.
+    s_hcill = HcillAsleep;
+#endif
     s_controller_state = ControllerStateFailed;
     return;
   }
+  s_cc2564_restarted_at = pbl_uptime_ticks();
   prv_uart_start();
 #ifdef CONFIG_BT_CC2564_SLEEP
   if (cc2564_take_sleep_ind()) {
@@ -1631,6 +1672,91 @@ static void prv_write_mbuf(uint8_t type, struct os_mbuf *om) {
   os_mbuf_free_chain(om);
 }
 
+#ifdef CONFIG_BT_CC2564_SLEEP
+// Safety net for a controller whose links died: with no link for long after
+// there was one, or a host that cannot sync, restart it. Data can also die on
+// a link that stays up, which neither side notices, so now and then ask the
+// phone something: without an answer the host ends the link after 30 s.
+#define WATCH_PERIOD_S   30U
+#define WATCH_ASK_S      300U
+#define WATCH_DOWN_MIN_S 60U
+#define WATCH_DOWN_MAX_S 1800U
+//! A command sent while the controller restarted was dropped, so its timeout
+//! (2 s) says nothing about the new start.
+#define RESTART_GRACE_S 3U
+
+static void prv_watch_work_fn(struct pbl_work *work);
+static PBL_DELAYED_WORK_DEFINE(s_watch_work, prv_watch_work_fn);
+
+static void prv_request_restart(void) {
+  pbl_mutex_lock(&s_tx_mutex, PBL_FOREVER);
+  if (s_controller_state != ControllerStatePending) {
+    s_controller_state = ControllerStatePending;
+    s_cc2564_restart_requested = true;
+    pbl_sem_give(&s_rx_ready);
+  }
+  pbl_mutex_unlock(&s_tx_mutex);
+}
+
+static int prv_watch_conn_cb(uint16_t conn_handle, void *arg) {
+  *(uint16_t *)arg = conn_handle;
+  return 0;
+}
+
+//! A phone that never answered is not asked again, or it would lose its link.
+static bool s_phone_answers = true;
+
+static int prv_watch_answer_cb(uint16_t conn_handle, const struct ble_gatt_error *error,
+                               struct ble_gatt_attr *attr, void *arg) {
+  static bool s_answered;
+
+  if (error->status == BLE_HS_ETIMEOUT) {
+    PBL_LOG_ERR("No answer from the phone: link dropped");
+    s_phone_answers = s_answered;
+  } else if (error->status == 0 || error->status >= BLE_HS_ERR_ATT_BASE) {
+    s_answered = true;
+  }
+  return 0;
+}
+
+static void prv_watch_work_fn(struct pbl_work *work) {
+  static uint64_t s_down_since;
+  static uint32_t s_down_limit_s = WATCH_DOWN_MIN_S;
+  static bool s_was_connected;
+  static uint64_t s_asked_at;
+  uint16_t conn_handle = BLE_HS_CONN_HANDLE_NONE;
+
+  ble_gap_conn_foreach_handle(prv_watch_conn_cb, &conn_handle);
+  const uint64_t now = pbl_uptime_ticks();
+  const bool synced = ble_hs_synced();
+  if (conn_handle == BLE_HS_CONN_HANDLE_NONE) {
+    s_asked_at = now;
+  } else if (synced && s_phone_answers &&
+             (now - s_asked_at) >= (uint64_t)WATCH_ASK_S * PBL_TICK_HZ) {
+    s_asked_at = now;
+    // Any answer will do, also an error.
+    (void)ble_gattc_read(conn_handle, 1U, prv_watch_answer_cb, nullptr);
+  }
+
+  if (!ble_hs_is_enabled() || (synced && conn_handle != BLE_HS_CONN_HANDLE_NONE)) {
+    s_was_connected = ble_hs_is_enabled();
+    s_down_since = 0U;
+    s_down_limit_s = WATCH_DOWN_MIN_S;
+  } else if (synced && !s_was_connected) {
+    s_down_since = 0U;
+  } else if (s_down_since == 0U) {
+    s_down_since = now;
+  } else if ((now - s_down_since) >= (uint64_t)s_down_limit_s * PBL_TICK_HZ) {
+    PBL_LOG_ERR("No link for %lu s", (unsigned long)s_down_limit_s);
+    s_down_since = now;
+    s_down_limit_s = PBL_MIN(s_down_limit_s * 5U, WATCH_DOWN_MAX_S);
+    prv_request_restart();
+  }
+
+  pbl_delayed_work_reschedule(&pbl_sys_workq, &s_watch_work, PBL_MSEC(WATCH_PERIOD_S * 1000U));
+}
+#endif
+
 void ble_transport_ll_init(void) {
   hci_h4_sm_init(&s_hci_h4sm, &s_hci_h4_allocs_from_ll, prv_hci_frame_cb);
   ble_transport_register_put_acl_from_ll_cb(prv_acl_put_signal);
@@ -1650,6 +1776,9 @@ void ble_transport_ll_init(void) {
 
   PBL_ASSERTN(pbl_thread_create(&s_hci_thread, &attr) == 0);
   pebble_task_register(PebbleTask_BTHCI, &s_hci_thread);
+#ifdef CONFIG_BT_CC2564_SLEEP
+  pbl_delayed_work_reschedule(&pbl_sys_workq, &s_watch_work, PBL_MSEC(WATCH_PERIOD_S * 1000U));
+#endif
 }
 
 bool pbl_bt_hci_uart_wait_ready(uint32_t timeout_ms) {
@@ -1714,6 +1843,14 @@ void pbl_bt_hci_uart_controller_unresponsive(void) {
 #ifdef CONFIG_BT_CONTROLLER_DA1468X
   s_reboot_requested = true;
   pbl_sem_give(&s_rx_ready);
+#elifdef CONFIG_BT_CC2564_SLEEP
+  if (s_controller_state != ControllerStateReady ||
+      (s_cc2564_restarts > 0U && (pbl_uptime_ticks() - s_cc2564_restarted_at) <
+                                     (uint64_t)RESTART_GRACE_S * PBL_TICK_HZ)) {
+    return;
+  }
+  PBL_LOG_ERR("CC2564 no answer: cmd %04x reply %04x", s_last_cmd, s_last_reply_cmd);
+  prv_request_restart();
 #endif
 }
 
@@ -1731,6 +1868,9 @@ int ble_transport_to_ll_cmd_impl(void *buf) {
   uint8_t type = HCI_H4_CMD;
 
   s_last_cmd = le16toh(cmd->opcode);
+#ifdef CONFIG_BT_CONTROLLER_CC2564
+  s_last_cmd_ticks = pbl_uptime_ticks();
+#endif
 #ifdef CONFIG_BT_CONTROLLER_DA1468X
   if (s_last_cmd == BLE_HCI_OP(BLE_HCI_OGF_CTLR_BASEBAND, BLE_HCI_OCF_CB_RESET)) {
     prv_acl_track_reset();
