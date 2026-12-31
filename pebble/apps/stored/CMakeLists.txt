@@ -119,6 +119,7 @@ function(pbl_stored_app name)
   target_link_options(stored_app_${name} PRIVATE
     -mcpu=cortex-m3
     -mthumb
+  -nostartfiles
     -Wl,--gc-sections
     -Wl,--warn-common
     -fPIE
