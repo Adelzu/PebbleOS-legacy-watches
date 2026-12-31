@@ -66,6 +66,7 @@ bool cc2564_cts_clear(void);
 #ifdef CONFIG_BT_CC2564_LINK_TEST
 /** What the next cc2564_boot() and its links run with. */
 enum cc2564_test {
+  CC2564_TEST_ADVERT_FIX, /**< The stock firmware's check after advertising stops */
   CC2564_TEST_LE_AWAKE,   /**< The LE core never sleeps */
   CC2564_TEST_PAGE_SCAN,  /**< Classic page scan on, as the stock firmware had */
   CC2564_TEST_CALIBRATE,  /**< Radio calibration every minute */
@@ -75,6 +76,8 @@ enum cc2564_test {
 };
 
 extern volatile uint8_t g_cc2564_test;
+/** The chip is a CC2564A (ROM 6.15): its memory addresses are known. */
+extern volatile bool g_cc2564_is_a;
 #endif
 
 /** @brief How far the last boot got, for diagnostics. */
