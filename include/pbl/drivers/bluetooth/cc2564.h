@@ -64,22 +64,19 @@ void cc2564_cts_wake_disable(void);
 bool cc2564_cts_clear(void);
 
 #ifdef CONFIG_BT_CC2564_LINK_TEST
-/** What the next cc2564_boot() and its links run with. */
+/** What links run with. lite.6 kept one for 2 h 42 min with a question to the
+ * phone every 10 s, the channel map read every 5 s, and no features request. */
 enum cc2564_test {
-  CC2564_TEST_NO_FEATURES, /**< Don't ask for the phone's features on connecting */
-  CC2564_TEST_LATENCY_0, /**< Slow interval, but no peripheral latency */
-  CC2564_TEST_STOCK_START, /**< The stock firmware's commands after the patch */
-  CC2564_TEST_ALL,       /**< The three above */
-  CC2564_TEST_RECONNECT, /**< A new link before 10 minutes, same controller start */
-  CC2564_TEST_RESTART,   /**< A controller restart before 10 minutes */
+  CC2564_TEST_FEATURES, /**< As lite.6, but with the features request */
+  CC2564_TEST_PHONE,    /**< Only the question to the phone */
+  CC2564_TEST_CHIP,     /**< Only the channel map read */
+  CC2564_TEST_PHONE_20, /**< Only the question to the phone, every 20 s */
+  CC2564_TEST_QUIET,    /**< Neither: known to fail, to check the place and time */
+  CC2564_TEST_GOOD,     /**< As lite.6: stay here */
   CC2564_TEST_NUM,
 };
 
 extern volatile uint8_t g_cc2564_test;
-
-static inline bool cc2564_test_has(enum cc2564_test test) {
-  return g_cc2564_test == test || g_cc2564_test == CC2564_TEST_ALL;
-}
 #endif
 
 /** @brief How far the last boot got, for diagnostics. */

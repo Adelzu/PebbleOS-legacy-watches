@@ -745,15 +745,10 @@ static uint8_t s_rx_dma_buf[1024];
 #endif
 
 #ifdef CONFIG_BT_CC2564_LINK_TEST
-//! Nothing was sent since the init script: the controller is as after a reset.
-static volatile bool s_cc2564_fresh;
 static uint64_t s_link_since;
 #endif
 
 static void prv_uart_start(void) {
-#ifdef CONFIG_BT_CC2564_LINK_TEST
-  s_cc2564_fresh = true;
-#endif
   // A controller driver that boots the controller has set the UART up already.
 #if !defined(CONFIG_BT_CONTROLLER_DA1468X) && !defined(CONFIG_BT_CONTROLLER_CC2564)
   if (BT_HCI_USART_TX != BT_HCI_USART) {
@@ -1754,23 +1749,25 @@ static uint32_t prv_secs_since(uint64_t ticks) {
 
 #ifdef CONFIG_BT_CC2564_LINK_TEST
 //! Data died 580 to 640 s after the link came up.
-#define TEST_HELD_S      1200U
-#define TEST_NO_LINK_S   300U
-//! How often to look at the channel map.
-#define TEST_MAP_S       5U
-#define TEST_RENEW_S     450U
-#define TEST_RENEW_MAX_S 510U
-#define TEST_QUIET_S     5U
+//! Data died up to 840 s after the link came up.
+#define TEST_HELD_S    1200U
+#define TEST_NO_LINK_S 300U
+#define TEST_PERIOD_S  5U
+
+static const struct {
+  uint16_t ask_s; //!< Ask the phone after this long without data
+  bool read_map;  //!< Read the channel map every 5 s
+} s_test_setups[CC2564_TEST_NUM] = {
+  [CC2564_TEST_FEATURES] = {.ask_s = 10U, .read_map = true},
+  [CC2564_TEST_PHONE] = {.ask_s = 10U},
+  [CC2564_TEST_CHIP] = {.ask_s = 280U, .read_map = true},
+  [CC2564_TEST_PHONE_20] = {.ask_s = 20U},
+  [CC2564_TEST_QUIET] = {.ask_s = 280U},
+  [CC2564_TEST_GOOD] = {.ask_s = 10U, .read_map = true},
+};
 
 //! When the controller whose setup failed was started: count it once.
 static uint64_t s_test_done_at = UINT64_MAX;
-#define OP_WRITE_LE_HOST_SUPPORT 0x0c6dU
-
-extern int ble_hs_hci_cmd_tx(uint16_t opcode, const void *cmd, uint8_t cmd_len, void *rsp,
-                             uint8_t rsp_len);
-
-//! We are ending the link on purpose.
-static bool s_test_ending;
 static uint32_t s_map_changes;
 static uint64_t s_map_changed_at;
 
@@ -1782,7 +1779,7 @@ static void prv_test_failed(void) {
   PBL_LOG_ERR("Link test %u: failed after %lu s, %lu map changes, last %lu s ago", g_cc2564_test,
               (unsigned long)prv_secs_since(s_link_since), (unsigned long)s_map_changes,
               (unsigned long)prv_secs_since(s_map_changed_at));
-  if (g_cc2564_test < CC2564_TEST_RESTART) {
+  if (g_cc2564_test < CC2564_TEST_GOOD) {
     g_cc2564_test++;
   }
 }
@@ -1800,7 +1797,7 @@ static bool prv_test_check_no_link(bool linked) {
     s_linked = false;
   }
   s_linked |= linked;
-  if (s_linked || s_setup == CC2564_TEST_RESTART || prv_secs_since(s_since) < TEST_NO_LINK_S) {
+  if (s_linked || s_setup == CC2564_TEST_GOOD || prv_secs_since(s_since) < TEST_NO_LINK_S) {
     return false;
   }
   PBL_LOG_ERR("Link test %u: no link", s_setup);
@@ -1824,7 +1821,8 @@ static bool prv_test_on_link(uint16_t conn_handle) {
   const uint32_t age = prv_secs_since(s_link_since);
 
   // The phone changes the channel map with link layer requests.
-  if (ble_hs_hci_read_chan_map(conn_handle, map) == 0 && memcmp(map, s_map, sizeof(map)) != 0) {
+  if (s_test_setups[g_cc2564_test].read_map && ble_hs_hci_read_chan_map(conn_handle, map) == 0 &&
+       memcmp(map, s_map, sizeof(map)) != 0) {
     memcpy(s_map, map, sizeof(map));
     s_map_changes++;
     s_map_changed_at = pbl_uptime_ticks();
@@ -1835,16 +1833,11 @@ static bool prv_test_on_link(uint16_t conn_handle) {
   if (!s_held && age >= TEST_HELD_S) {
     s_held = true;
     PBL_LOG_ERR("Link test %u: held for 20 minutes", g_cc2564_test);
-  }
-  if (g_cc2564_test >= CC2564_TEST_RECONNECT && age >= TEST_RENEW_S && !s_test_ending &&
-      (prv_secs_since(s_last_acl_ticks) >= TEST_QUIET_S || age >= TEST_RENEW_MAX_S)) {
-    PBL_LOG_ERR("Link test %u: renewing after %lu s, %lu map changes", g_cc2564_test,
-                (unsigned long)age, (unsigned long)s_map_changes);
-    if (g_cc2564_test == CC2564_TEST_RESTART) {
+    if (g_cc2564_test < CC2564_TEST_GOOD) {
+      s_test_done_at = s_cc2564_restarted_at;
+      g_cc2564_test++;
       return true;
     }
-    // Does a new link do, without restarting the controller?
-    s_test_ending = ble_gap_terminate(conn_handle, BLE_ERR_REM_USER_CONN_TERM) == 0;
   }
   return false;
 }
@@ -1868,9 +1861,7 @@ static int prv_watch_gap_event(struct ble_gap_event *event, void *arg) {
 #ifdef CONFIG_BT_CC2564_LINK_TEST
     // A minute: links that never worked tell nothing. A phone that leaves
     // looks the same, see the time without data.
-    const bool ending = s_test_ending;
-    s_test_ending = false;
-    if (!ending && event->disconnect.reason >= BLE_HS_ERR_HCI_BASE &&
+    if (event->disconnect.reason >= BLE_HS_ERR_HCI_BASE &&
         event->disconnect.reason != BLE_HS_HCI_ERR(BLE_ERR_REM_USER_CONN_TERM) &&
         prv_secs_since(s_link_since) >= 60U) {
       prv_test_failed();
@@ -1886,12 +1877,6 @@ static int prv_watch_gap_event(struct ble_gap_event *event, void *arg) {
 // restart the controller. A phone that never answers is not asked again, as
 // the host ends the link when a read times out (30 s).
 #define PROBE_LOG_S     10U
-#ifdef CONFIG_BT_CC2564_LINK_TEST
-// Closer, to tell whether data dies before or after a channel map change.
-#define PROBE_QUIET_S   10U
-#else
-#define PROBE_QUIET_S   WATCH_QUIET_S
-#endif
 #define PROBE_DEAD_S    20U
 #define PROBE_MAX_FAILS 2U
 #define COUNTERS_LOG_S  300U
@@ -2028,18 +2013,12 @@ static void prv_watch_work_fn(struct pbl_work *work) {
 #endif
   if (s_controller_state == ControllerStateReady && ble_hs_synced()) {
 #ifdef CONFIG_BT_CC2564_LINK_TEST
-    static uint64_t s_le_host_set_for = UINT64_MAX;
-    if (cc2564_test_has(CC2564_TEST_STOCK_START) && s_le_host_set_for != s_cc2564_restarted_at) {
-      s_le_host_set_for = s_cc2564_restarted_at;
-      static const uint8_t le_host[] = {1, 0};
-      const int rc = ble_hs_hci_cmd_tx(OP_WRITE_LE_HOST_SUPPORT, le_host, sizeof(le_host), nullptr, 0U);
-      PBL_LOG_ERR("CC2564 test %u: LE host %d", g_cc2564_test, rc);
-    }
     if (conn_handle != BLE_HS_CONN_HANDLE_NONE && prv_test_on_link(conn_handle)) {
       prv_request_restart();
     }
 #endif
-    if ((pbl_uptime_ticks() - s_last_rx_ticks) >= quiet_ticks) {
+    if ((pbl_uptime_ticks() - s_last_rx_ticks) >= quiet_ticks &&
+        (conn_handle == BLE_HS_CONN_HANDLE_NONE || s_test_setups[g_cc2564_test].read_map)) {
       prv_watch_ask(conn_handle);
     }
     if (prv_probe_check(conn_handle)) {
@@ -2048,7 +2027,7 @@ static void prv_watch_work_fn(struct pbl_work *work) {
 #endif
       prv_request_restart();
     } else if (conn_handle != BLE_HS_CONN_HANDLE_NONE &&
-               prv_secs_since(s_last_acl_ticks) >= PROBE_QUIET_S) {
+               prv_secs_since(s_last_acl_ticks) >= s_test_setups[g_cc2564_test].ask_s) {
       prv_probe_phone(conn_handle);
     }
   }
@@ -2075,7 +2054,7 @@ static void prv_watch_work_fn(struct pbl_work *work) {
   // Due once it has been quiet for long enough, not a whole period later.
 #ifdef CONFIG_BT_CC2564_LINK_TEST
   if (conn_handle != BLE_HS_CONN_HANDLE_NONE) {
-    pbl_delayed_work_reschedule(&pbl_sys_workq, &s_watch_work, PBL_TICKS(TEST_MAP_S * PBL_TICK_HZ));
+    pbl_delayed_work_reschedule(&pbl_sys_workq, &s_watch_work, PBL_TICKS(TEST_PERIOD_S * PBL_TICK_HZ));
     return;
   }
 #endif
@@ -2202,33 +2181,10 @@ void pbl_bt_hci_uart_copy_status(char *buf, size_t len) {
 }
 
 #ifdef CONFIG_BT_CC2564_LINK_TEST
-//! Commands the stock firmware does not send: answer them here.
-static bool prv_test_answer_here(struct ble_hci_cmd *cmd, bool fresh) {
-  static const uint8_t all_events[] = {0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x3f};
-
-  if (s_last_cmd == BLE_HCI_OP(BLE_HCI_OGF_LE, BLE_HCI_OCF_LE_RD_REM_FEAT)) {
-    return cc2564_test_has(CC2564_TEST_NO_FEATURES);
-  }
-  if (!cc2564_test_has(CC2564_TEST_STOCK_START)) {
-    return false;
-  }
-  switch (s_last_cmd) {
-    case HCI_OP_RESET:
-      if (fresh) {
-        s_rnd_in_use_valid = false;
-      }
-      return fresh;
-    case BLE_HCI_OP(BLE_HCI_OGF_CTLR_BASEBAND, BLE_HCI_OCF_CB_SET_EVENT_MASK):
-      if (cmd->length == sizeof(all_events)) {
-        memcpy(cmd->data, all_events, sizeof(all_events));
-      }
-      return false;
-    case BLE_HCI_OP(BLE_HCI_OGF_LE, BLE_HCI_OCF_LE_SET_EVENT_MASK):
-    case BLE_HCI_OP(BLE_HCI_OGF_LE, BLE_HCI_OCF_LE_WR_SUGG_DEF_DATA_LEN):
-      return true;
-    default:
-      return false;
-  }
+//! A peripheral may ask for the peer's features only since Bluetooth 4.1.
+static bool prv_test_answer_here(void) {
+  return s_last_cmd == BLE_HCI_OP(BLE_HCI_OGF_LE, BLE_HCI_OCF_LE_RD_REM_FEAT) &&
+         g_cc2564_test != CC2564_TEST_FEATURES;
 }
 #endif
 
@@ -2258,9 +2214,7 @@ int ble_transport_to_ll_cmd_impl(void *buf) {
     return 0;
   }
 #ifdef CONFIG_BT_CC2564_LINK_TEST
-  const bool fresh = s_cc2564_fresh;
-  s_cc2564_fresh = false;
-  if (prv_test_answer_here(cmd, fresh) && prv_queue_fake_reply(s_last_cmd)) {
+  if (prv_test_answer_here() && prv_queue_fake_reply(s_last_cmd)) {
     ble_transport_free(buf);
     return 0;
   }
