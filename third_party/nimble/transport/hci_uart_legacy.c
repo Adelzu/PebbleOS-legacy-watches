@@ -31,6 +31,7 @@
 #ifdef CONFIG_BT_CONTROLLER_CC2564
 #include <pbl/bluetooth/le_crypto.h>
 #include <pbl/drivers/bluetooth/cc2564.h>
+#include <pbl/drivers/power/charger.h>
 #include <pbl/drivers/rtc.h>
 #include <pbl/soc/stm32/sleep.h>
 
@@ -689,12 +690,23 @@ static int prv_hci_frame_cb(uint8_t pkt_type, void *data) {
   return -1;
 }
 
+#ifdef CONFIG_BT_CC2564_SLEEP
+static volatile uint32_t s_rx_bytes;
+static volatile uint32_t s_rx_errors;
+#endif
+
 static void prv_rx_irq_handler(UARTDevice *dev, uint8_t data, const UARTRXErrorFlags *err_flags) {
 #ifdef CONFIG_BT_CONTROLLER_DA1468X
   if (err_flags->overrun_error) {
     s_rx_overruns++;
   }
   s_tx_stalls = 0U;
+#endif
+#ifdef CONFIG_BT_CC2564_SLEEP
+  s_rx_bytes++;
+  if (err_flags->overrun_error || err_flags->framing_error) {
+    s_rx_errors++;
+  }
 #endif
   uint32_t head = s_rx_head;
   uint32_t next = (head + 1U) % RX_RING_SIZE;
@@ -1038,6 +1050,20 @@ static volatile uint8_t s_hcill_last_rx;
 static volatile uint8_t s_hcill_last_tx;
 static volatile uint64_t s_hcill_msg_ticks;
 
+//! What a controller that did not wake up looked like, for the log.
+static struct {
+  volatile bool valid;
+  uint32_t count;
+  bool cts;
+  uint8_t last_rx;
+  uint8_t last_tx;
+  uint32_t rx_bytes;  //!< Since the first try, as the errors
+  uint32_t rx_errors;
+  uint32_t asleep_ms; //!< From the last sleep message to the first try
+} s_wake_failure;
+
+static void prv_watch_now(void);
+
 //! With s_tx_mutex held.
 static void prv_hcill_send(uint8_t msg) {
   cc2564_send_hcill(msg);
@@ -1151,6 +1177,10 @@ static bool prv_is_hcill(uint8_t c) {
 //! Take s_tx_mutex with the controller awake, waking it if needed.
 //! @return false if it would not wake; the mutex is then not held.
 static bool prv_hcill_lock_awake(void) {
+  const uint32_t rx_bytes = s_rx_bytes;
+  const uint32_t rx_errors = s_rx_errors;
+  const uint64_t asleep_ticks = pbl_uptime_ticks() - s_hcill_msg_ticks;
+
   for (int attempt = 0; attempt < HCILL_WAKE_ATTEMPTS; attempt++) {
     pbl_mutex_lock(&s_tx_mutex, PBL_FOREVER);
     // Restarting or off: drop the packet, and keep wake messages off the UART.
@@ -1196,11 +1226,15 @@ static bool prv_hcill_lock_awake(void) {
   (void)prv_hcill_sleep_again(HcillWaking);
   pbl_mutex_unlock(&s_tx_mutex);
 
-  static uint32_t s_wake_failures;
-  s_wake_failures++;
-  if (s_wake_failures <= 3U || (s_wake_failures % 256U) == 0U) {
-    PBL_LOG_ERR("CC2564 did not wake up (%lu)", (unsigned long)s_wake_failures);
-  }
+  s_wake_failure.count++;
+  s_wake_failure.cts = cc2564_cts_clear();
+  s_wake_failure.last_rx = s_hcill_last_rx;
+  s_wake_failure.last_tx = s_hcill_last_tx;
+  s_wake_failure.rx_bytes = s_rx_bytes - rx_bytes;
+  s_wake_failure.rx_errors = s_rx_errors - rx_errors;
+  s_wake_failure.asleep_ms = (uint32_t)((asleep_ticks * 1000U) / PBL_TICK_HZ);
+  s_wake_failure.valid = true;
+  prv_watch_now(); // logs it, with the battery
   ble_hs_sched_reset(BLE_HS_ECONTROLLER);
   return false;
 }
@@ -1700,6 +1734,33 @@ static void prv_write_mbuf(uint8_t type, struct os_mbuf *om) {
 static void prv_watch_work_fn(struct pbl_work *work);
 static PBL_DELAYED_WORK_DEFINE(s_watch_work, prv_watch_work_fn);
 
+static void prv_watch_now(void) {
+  pbl_delayed_work_reschedule(&pbl_sys_workq, &s_watch_work, PBL_NO_WAIT);
+}
+
+static void prv_log_wake_failure(void) {
+  struct pbl_charger_measurements battery = {0};
+  bool usb = false;
+  bool charging = false;
+
+  if (!s_wake_failure.valid) {
+    return;
+  }
+  s_wake_failure.valid = false;
+  if (s_wake_failure.count > 20U && (s_wake_failure.count % 64U) != 0U) {
+    return;
+  }
+  (void)pbl_charger_get_measurements(CHARGER, &battery);
+  (void)pbl_charger_is_online(CHARGER, &usb);
+  (void)pbl_charger_is_charging(CHARGER, &charging);
+  PBL_LOG_ERR("CC2564 did not wake up (%lu): usb %d charging %d %ld mV",
+              (unsigned long)s_wake_failure.count, usb, charging, (long)battery.voltage_mv);
+  PBL_LOG_ERR("Asleep %lu ms, cts %d, last %02x in %02x out, got %lu, errors %lu",
+              (unsigned long)s_wake_failure.asleep_ms, s_wake_failure.cts, s_wake_failure.last_rx,
+              s_wake_failure.last_tx, (unsigned long)s_wake_failure.rx_bytes,
+              (unsigned long)s_wake_failure.rx_errors);
+}
+
 static void prv_request_restart(void) {
   pbl_mutex_lock(&s_tx_mutex, PBL_FOREVER);
   if (s_controller_state != ControllerStatePending) {
@@ -1738,6 +1799,7 @@ static void prv_watch_work_fn(struct pbl_work *work) {
   static uint64_t s_asked_at;
   uint16_t conn_handle = BLE_HS_CONN_HANDLE_NONE;
 
+  prv_log_wake_failure();
   ble_gap_conn_foreach_handle(prv_watch_conn_cb, &conn_handle);
   const uint64_t now = pbl_uptime_ticks();
   const bool synced = ble_hs_synced();
