@@ -1165,6 +1165,11 @@ static bool prv_hcill_lock_awake(void) {
     // Whatever the state, send WAKE_UP_IND: if the controller is waking us
     // at the same time, its WAKE_UP_IND then counts as the acknowledgment.
     pbl_irq_lock();
+    if (s_hcill == HcillAwake) {
+      // Its answer to another thread came just now: don't take it back.
+      pbl_irq_unlock();
+      return true;
+    }
     if (s_hcill == HcillAsleep) {
       cc2564_cts_wake_disable();
       soc_stm32_stop_block();
