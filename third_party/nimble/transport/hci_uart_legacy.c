@@ -1834,8 +1834,9 @@ static void prv_watch_work_fn(struct pbl_work *work) {
 // A phone with LE Ping (Bluetooth 4.1) checks an encrypted link on which it
 // got nothing for 30 s, also when the peer has no LE Ping. After some 20 of
 // these checks the CC2564A receives no more data until it is power cycled. So
-// send something before the phone checks: every 20 s held, every 45 s did not.
-#define SEND_QUIET_S 20U
+// send something before the phone checks. Every 15 s held, every 40 s did not,
+// and with every 20 s it took 2 hours.
+#define SEND_QUIET_S 15U
 #define SEND_RETRY_S 2U
 
 static void prv_send_work_fn(struct pbl_work *work);
