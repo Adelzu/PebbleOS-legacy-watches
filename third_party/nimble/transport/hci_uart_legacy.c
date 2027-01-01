@@ -1631,6 +1631,10 @@ static void prv_write(const uint8_t *data, size_t len) {
 #endif
 }
 
+#ifdef CONFIG_BT_CC2564A
+static volatile uint64_t s_last_acl_tx_ticks;
+#endif
+
 static void prv_write_mbuf(uint8_t type, struct os_mbuf *om) {
   if (type == HCI_H4_ACL) {
     s_acl_tx++;
@@ -1653,6 +1657,9 @@ static void prv_write_mbuf(uint8_t type, struct os_mbuf *om) {
   for (struct os_mbuf *x = om; x != NULL; x = SLIST_NEXT(x, om_next)) {
     prv_write(x->om_data, x->om_len);
   }
+#ifdef CONFIG_BT_CC2564A
+  s_last_acl_tx_ticks = pbl_uptime_ticks();
+#endif
 #ifdef CONFIG_BT_CONTROLLER_DA1468X
   // Only commands time out in the host. With nothing but data to send, a
   // controller that stopped would hold every writer up and the link open.
@@ -1755,6 +1762,37 @@ static void prv_watch_work_fn(struct pbl_work *work) {
 
   pbl_delayed_work_reschedule(&pbl_sys_workq, &s_watch_work, PBL_MSEC(WATCH_PERIOD_S * 1000U));
 }
+
+#ifdef CONFIG_BT_CC2564A
+// A phone with LE Ping (Bluetooth 4.1) checks an encrypted link on which it
+// got nothing for 30 s, also when the peer has no LE Ping. After some 20 of
+// these checks the CC2564A receives no more data until it is power cycled. So
+// send something before the phone checks: every 20 s held, every 45 s did not.
+#define SEND_QUIET_S 20U
+#define SEND_RETRY_S 2U
+
+static void prv_send_work_fn(struct pbl_work *work);
+static PBL_DELAYED_WORK_DEFINE(s_send_work, prv_send_work_fn);
+
+static void prv_send_work_fn(struct pbl_work *work) {
+  static const uint8_t zero;
+  const uint64_t limit = (uint64_t)SEND_QUIET_S * PBL_TICK_HZ;
+  const uint64_t quiet = pbl_uptime_ticks() - s_last_acl_tx_ticks;
+  uint16_t conn_handle = BLE_HS_CONN_HANDLE_NONE;
+  struct ble_gap_conn_desc desc;
+  uint64_t next = limit;
+
+  ble_gap_conn_foreach_handle(prv_watch_conn_cb, &conn_handle);
+  if (quiet < limit) {
+    next = limit - quiet;
+  } else if (ble_gap_conn_find(conn_handle, &desc) == 0 && desc.sec_state.encrypted &&
+             // Nothing answers a write command, and a service declaration takes none.
+             ble_gattc_write_no_rsp_flat(conn_handle, 1U, &zero, sizeof(zero)) != 0) {
+    next = (uint64_t)SEND_RETRY_S * PBL_TICK_HZ;
+  }
+  pbl_delayed_work_reschedule(&pbl_sys_workq, &s_send_work, PBL_TICKS(next));
+}
+#endif
 #endif
 
 void ble_transport_ll_init(void) {
@@ -1778,6 +1816,9 @@ void ble_transport_ll_init(void) {
   pebble_task_register(PebbleTask_BTHCI, &s_hci_thread);
 #ifdef CONFIG_BT_CC2564_SLEEP
   pbl_delayed_work_reschedule(&pbl_sys_workq, &s_watch_work, PBL_MSEC(WATCH_PERIOD_S * 1000U));
+#ifdef CONFIG_BT_CC2564A
+  pbl_delayed_work_reschedule(&pbl_sys_workq, &s_send_work, PBL_MSEC(SEND_QUIET_S * 1000U));
+#endif
 #endif
 }
 
