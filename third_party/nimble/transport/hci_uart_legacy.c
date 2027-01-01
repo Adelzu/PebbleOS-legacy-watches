@@ -116,6 +116,15 @@ static volatile uint32_t s_tx_stalls;
 #define TX_STALLS_MAX 2U
 #endif
 static volatile uint32_t s_acl_completed;
+#ifdef CONFIG_BT_CC2564A
+//! On this link, time between packets the phone confirmed.
+#define LATE_S      20U
+#define VERY_LATE_S 25U
+static volatile uint64_t s_confirmed_at;
+static volatile uint32_t s_longest_gap;
+static volatile uint16_t s_late;
+static volatile uint16_t s_very_late;
+#endif
 static volatile uint8_t s_last_reply_len;
 static char s_reset_snapshot[32];
 
@@ -595,6 +604,14 @@ static void prv_note_evt(struct ble_hci_ev *ev) {
       uint8_t *entry = &ev->data[1 + 4 * i];
       uint16_t count = entry[2] | (entry[3] << 8);
       s_acl_completed += count;
+#ifdef CONFIG_BT_CC2564A
+      const uint64_t now = pbl_uptime_ticks();
+      const uint32_t gap = (s_confirmed_at != 0U) ? (uint32_t)(now - s_confirmed_at) : 0U;
+      s_confirmed_at = now;
+      s_longest_gap = PBL_MAX(s_longest_gap, gap);
+      s_late += gap > LATE_S * PBL_TICK_HZ;
+      s_very_late += gap > VERY_LATE_S * PBL_TICK_HZ;
+#endif
       prv_note_completed(count);
 #ifdef CONFIG_BT_CONTROLLER_DA1468X
       count = prv_acl_track_completed((entry[0] | (entry[1] << 8)) & 0x0fffU, count);
@@ -1725,6 +1742,7 @@ static void prv_write_mbuf(uint8_t type, struct os_mbuf *om) {
 // phone something: without an answer the host ends the link after 30 s.
 #define WATCH_PERIOD_S   30U
 #define WATCH_ASK_S      300U
+#define GAPS_LOG_S       3600U
 #define WATCH_DOWN_MIN_S 60U
 #define WATCH_DOWN_MAX_S 1800U
 //! A command sent while the controller restarted was dropped, so its timeout
@@ -1792,6 +1810,34 @@ static int prv_watch_answer_cb(uint16_t conn_handle, const struct ble_gatt_error
   return 0;
 }
 
+#ifdef CONFIG_BT_CC2564A
+//! When a link is gone and every hour: did what we sent reach the phone in
+//! time to keep it from checking the link?
+static void prv_log_gaps(bool linked) {
+  static uint64_t s_since;
+  static uint64_t s_logged_at;
+  const uint64_t now = pbl_uptime_ticks();
+
+  if (s_since != 0U &&
+      (!linked || (now - s_logged_at) >= (uint64_t)GAPS_LOG_S * PBL_TICK_HZ)) {
+    s_logged_at = now;
+    PBL_LOG_ERR("Link %lu s, up %d: %u gaps over 20 s, %u over 25 s, longest %lu ms",
+                (unsigned long)((now - s_since) / PBL_TICK_HZ), linked, s_late, s_very_late,
+                (unsigned long)(((uint64_t)s_longest_gap * 1000U) / PBL_TICK_HZ));
+  }
+  if (!linked) {
+    s_since = 0U;
+  } else if (s_since == 0U) {
+    s_since = now;
+    s_logged_at = now;
+    s_confirmed_at = 0U;
+    s_longest_gap = 0U;
+    s_late = 0U;
+    s_very_late = 0U;
+  }
+}
+#endif
+
 static void prv_watch_work_fn(struct pbl_work *work) {
   static uint64_t s_down_since;
   static uint32_t s_down_limit_s = WATCH_DOWN_MIN_S;
@@ -1801,6 +1847,9 @@ static void prv_watch_work_fn(struct pbl_work *work) {
 
   prv_log_wake_failure();
   ble_gap_conn_foreach_handle(prv_watch_conn_cb, &conn_handle);
+#ifdef CONFIG_BT_CC2564A
+  prv_log_gaps(conn_handle != BLE_HS_CONN_HANDLE_NONE);
+#endif
   const uint64_t now = pbl_uptime_ticks();
   const bool synced = ble_hs_synced();
   if (conn_handle == BLE_HS_CONN_HANDLE_NONE) {
